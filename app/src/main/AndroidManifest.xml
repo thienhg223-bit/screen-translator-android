@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Quyền mạng để tải model ngôn ngữ ML Kit On-device lần đầu (và mở rộng Gemini/DeepL API sau này) -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <!-- Quyền vẽ lớp phủ (Floating Bubble, khung ROI phụ đề, lớp Canvas dịch truyện) đè lên ứng dụng khác -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
+    <!-- Quyền chạy Foreground Service xuyên suốt từ Android 9 (API 28) đến Android 14+ (API 34+) -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+
+    <!-- Quyền hiển thị thông báo điều khiển Foreground Service trên Android 13+ (API 33+) -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <application
+        android:name=".ScreenTranslatorApp"
+        android:allowBackup="true"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.ScreenTranslator"
+        tools:targetApi="34">
+
+        <!-- Metadata hỗ trợ Google Play Services chuẩn bị trước tài nguyên ML Kit OCR đa ngôn ngữ -->
+        <meta-data
+            android:name="com.google.mlkit.vision.DEPENDENCIES"
+            android:value="ocr,ocr_chinese,ocr_japanese,ocr_korean" />
+
+        <activity
+            android:name=".ui.MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.ScreenTranslator">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!--
+            Foreground Service chụp màn hình & hiển thị lớp phủ dịch trực tiếp.
+            Bắt buộc khai báo foregroundServiceType="mediaProjection" cho Android 10–14+.
+            Lưu ý trên Android 14+ (API 34+): chỉ được gọi startForeground(..., FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+            SAU KHI người dùng cấp quyền qua MediaProjectionManager.createScreenCaptureIntent().
+        -->
+        <service
+            android:name=".service.ScreenTranslateService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
+
+    </application>
+
+</manifest>

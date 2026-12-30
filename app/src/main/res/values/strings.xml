@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Screen Translator</string>
+    <string name="notification_channel_name">Dịch màn hình trực tiếp</string>
+    <string name="notification_channel_desc">Duy trì dịch phụ đề video và truyện tranh trên màn hình</string>
+    <string name="notification_title_running">Screen Translator đang hoạt động</string>
+    <string name="notification_text_subtitle_mode">Chế độ Phụ đề Video • Chạm nút nổi để điều khiển</string>
+    <string name="notification_text_comic_mode">Chế độ Truyện tranh • Bấm \"Dịch trang này\" để quét</string>
+    <string name="action_stop_service">Tắt dịch vụ</string>
+</resources>
