@@ -16,6 +16,9 @@
     <!-- Quyền hiển thị thông báo điều khiển Foreground Service trên Android 13+ (API 33+) -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <!-- Quyền kích hoạt trình cài đặt gói cập nhật APK trực tiếp từ trong ứng dụng (OTA Update) -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
     <application
         android:name=".ScreenTranslatorApp"
         android:allowBackup="true"
@@ -55,6 +58,17 @@
             android:enabled="true"
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
+
+        <!-- FileProvider chia sẻ URI an toàn của file APK cập nhật cho Package Installer của Android -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
     </application>
 

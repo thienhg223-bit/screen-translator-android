@@ -55,6 +55,7 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
@@ -70,6 +71,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
@@ -102,6 +104,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.screentranslator.app.BuildConfig
 import com.screentranslator.app.model.LanguageCatalog
 import com.screentranslator.app.model.LanguageOption
 import com.screentranslator.app.model.LanguagePair
@@ -109,6 +112,9 @@ import com.screentranslator.app.model.OfflineModelStatus
 import com.screentranslator.app.model.TranslationMode
 import com.screentranslator.app.service.ScreenTranslateService
 import com.screentranslator.app.ui.theme.ScreenTranslatorTheme
+import com.screentranslator.app.update.OtaUpdateUiState
+import com.screentranslator.app.update.ReleaseUpdateInfo
+import java.io.File
 
 class MainActivity : ComponentActivity() {
 
@@ -131,12 +137,49 @@ fun MainScreen(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val otaState by viewModel.otaState.collectAsStateWithLifecycle()
 
     var hasOverlayPermission by remember {
         mutableStateOf(Settings.canDrawOverlays(context))
     }
     var hasNotificationPermission by remember {
         mutableStateOf(checkNotificationPermission(context))
+    }
+    var pendingInstallApkFile by remember {
+        mutableStateOf<File?>(null)
+    }
+
+    val unknownSourcesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        val file = pendingInstallApkFile
+        if (file != null && file.exists() && viewModel.appUpdateManager.canRequestPackageInstalls()) {
+            pendingInstallApkFile = null
+            viewModel.appUpdateManager.launchApkInstaller(file)
+        }
+    }
+
+    val triggerApkInstall: (File) -> Unit = { apkFile ->
+        if (viewModel.appUpdateManager.canRequestPackageInstalls()) {
+            val launched = viewModel.appUpdateManager.launchApkInstaller(apkFile)
+            if (!launched) {
+                Toast.makeText(
+                    context,
+                    "Không thể mở trình cài đặt APK.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        } else {
+            pendingInstallApkFile = apkFile
+            Toast.makeText(
+                context,
+                "Hãy bật \"Cho phép từ nguồn này\" (1 lần đầu) để cập nhật trực tiếp.",
+                Toast.LENGTH_LONG
+            ).show()
+            unknownSourcesLauncher.launch(
+                viewModel.appUpdateManager.createUnknownSourcesSettingsIntent()
+            )
+        }
     }
 
     // Tự động làm mới trạng thái quyền & danh sách gói ngôn ngữ đã tải khi quay lại ứng dụng
@@ -146,6 +189,15 @@ fun MainScreen(
                 hasOverlayPermission = Settings.canDrawOverlays(context)
                 hasNotificationPermission = checkNotificationPermission(context)
                 viewModel.refreshDownloadedModels()
+
+                val pendingFile = pendingInstallApkFile
+                if (pendingFile != null &&
+                    pendingFile.exists() &&
+                    viewModel.appUpdateManager.canRequestPackageInstalls()
+                ) {
+                    pendingInstallApkFile = null
+                    viewModel.appUpdateManager.launchApkInstaller(pendingFile)
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -234,7 +286,7 @@ fun MainScreen(
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = "Dịch Phụ đề Video & Truyện tranh On-device",
+                                text = "v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE}) • On-device OTA",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -255,6 +307,16 @@ fun MainScreen(
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            // 0. Thẻ kết nối cập nhật OTA trực tiếp từ GitHub Releases
+            OtaUpdateCard(
+                otaState = otaState,
+                onCheckUpdates = { viewModel.checkForUpdates(silent = false) },
+                onDownloadAndInstall = { info ->
+                    viewModel.startUpdateDownload(info, onReadyToInstall = triggerApkInstall)
+                },
+                onInstallReadyFile = triggerApkInstall
+            )
+
             // 1. Thẻ trạng thái Service thời gian thực + Nút Bật/Tắt nhanh
             ServiceStatusBanner(uiState = uiState)
 
@@ -310,6 +372,168 @@ fun MainScreen(
             )
 
             Spacer(modifier = Modifier.height(20.dp))
+        }
+    }
+}
+
+@Composable
+private fun OtaUpdateCard(
+    otaState: OtaUpdateUiState,
+    onCheckUpdates: () -> Unit,
+    onDownloadAndInstall: (ReleaseUpdateInfo) -> Unit,
+    onInstallReadyFile: (File) -> Unit
+) {
+    val isHighlight = otaState is OtaUpdateUiState.UpdateAvailable ||
+        otaState is OtaUpdateUiState.Downloading ||
+        otaState is OtaUpdateUiState.ReadyToInstall
+
+    OutlinedCard(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(
+            width = if (isHighlight) 1.8.dp else 1.dp,
+            color = if (isHighlight) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+        ),
+        colors = CardDefaults.outlinedCardColors(
+            containerColor = if (isHighlight) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+            } else {
+                MaterialTheme.colorScheme.surface
+            }
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.SystemUpdate,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Cập nhật ứng dụng từ xa (GitHub OTA)",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    val subtitle = when (otaState) {
+                        OtaUpdateUiState.Idle ->
+                            "Đang dùng v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})"
+                        OtaUpdateUiState.Checking ->
+                            "Đang kiểm tra bản cập nhật mới trên GitHub..."
+                        is OtaUpdateUiState.UpToDate ->
+                            "Bạn đang ở bản mới nhất: ${otaState.currentVersionText} ✓"
+                        is OtaUpdateUiState.UpdateAvailable ->
+                            "🎉 Đã có bản mới ${otaState.info.tagName} (${otaState.info.apkSizeMbText})"
+                        is OtaUpdateUiState.Downloading ->
+                            "Đang tải ${otaState.info.tagName}: ${otaState.progressPercent}% (${otaState.downloadedMb} / ${otaState.totalMb})"
+                        is OtaUpdateUiState.ReadyToInstall ->
+                            "Đã tải xong ${otaState.info.tagName}! Sẵn sàng cài đặt đè."
+                        is OtaUpdateUiState.Error ->
+                            otaState.message
+                    }
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (otaState is OtaUpdateUiState.Error) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                }
+
+                if (otaState is OtaUpdateUiState.Idle ||
+                    otaState is OtaUpdateUiState.UpToDate ||
+                    otaState is OtaUpdateUiState.Error
+                ) {
+                    FilledTonalButton(
+                        onClick = onCheckUpdates,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Kiểm tra", style = MaterialTheme.typography.labelMedium)
+                    }
+                } else if (otaState is OtaUpdateUiState.Checking) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(20.dp),
+                        strokeWidth = 2.5.dp
+                    )
+                }
+            }
+
+            when (otaState) {
+                is OtaUpdateUiState.UpdateAvailable -> {
+                    Text(
+                        text = otaState.info.releaseNotes,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Button(
+                        onClick = { onDownloadAndInstall(otaState.info) },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CloudDownload,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Tải & Cập nhật ngay (${otaState.info.apkSizeMbText})",
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
+                is OtaUpdateUiState.Downloading -> {
+                    LinearProgressIndicator(
+                        progress = { (otaState.progressPercent / 100f).coerceIn(0f, 1f) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(8.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                    )
+                }
+
+                is OtaUpdateUiState.ReadyToInstall -> {
+                    Button(
+                        onClick = { onInstallReadyFile(otaState.apkFile) },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.SystemUpdate,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Cài đặt bản ${otaState.info.tagName} ngay",
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
+                else -> Unit
+            }
         }
     }
 }
@@ -675,7 +899,6 @@ private fun LanguagePairCard(
                 )
             }
 
-            // Hàng chip 5 cặp ngôn ngữ gần nhất (đồng bộ với FloatingControlView)
             if (recentPairs.isNotEmpty()) {
                 val activePair = LanguagePair(sourceLanguage.code, targetLanguage.code)
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -793,9 +1016,6 @@ private fun LanguageSelectorButton(
     }
 }
 
-/**
- * Hộp thoại chọn ngôn ngữ động từ TranslateLanguage.getAllLanguages() kèm ô tìm kiếm tiếng Việt.
- */
 @Composable
 private fun SearchableLanguagePickerDialog(
     dialogTitle: String,
@@ -907,10 +1127,6 @@ private fun SearchableLanguagePickerDialog(
     )
 }
 
-/**
- * Mục Quản lý gói ngôn ngữ Offline thông qua ML Kit RemoteModelManager:
- * Hiển thị trạng thái Đã tải / Đang tải / Chưa tải, hỗ trợ tìm kiếm, Tải về và Xóa gói ngôn ngữ.
- */
 @Composable
 private fun OfflineModelManagerCard(
     uiState: MainUiState,

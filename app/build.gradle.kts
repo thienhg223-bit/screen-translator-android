@@ -8,12 +8,20 @@ android {
     namespace = "com.screentranslator.app"
     compileSdk = 35
 
+    // Tự động tăng versionCode theo GITHUB_RUN_NUMBER mỗi khi push code mới lên GitHub
+    val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()
+    val appVersionCode = if (ciRunNumber != null) 100 + ciRunNumber else 100
+    val appVersionName = if (ciRunNumber != null) "1.1.$ciRunNumber" else "1.1.0"
+
     defaultConfig {
         applicationId = "com.screentranslator.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = appVersionCode
+        versionName = appVersionName
+
+        buildConfigField("String", "GITHUB_OWNER", "\"thienhg223-bit\"")
+        buildConfigField("String", "GITHUB_REPO", "\"screen-translator-android\"")
 
         vectorDrawables {
             useSupportLibrary = true
@@ -26,10 +34,21 @@ android {
         }
     }
 
+    signingConfigs {
+        getByName("debug") {
+            // Dùng chung 1 khóa ký cố định giữa mọi máy ảo GitHub Actions để Android cho phép cài đè cập nhật (OTA)
+            storeFile = file("ota-debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -37,6 +56,7 @@ android {
         }
         debug {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 

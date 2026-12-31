@@ -1,4 +1,4 @@
-name: Build Debug APK
+name: Build Debug APK & Publish OTA Release
 
 on:
   push:
@@ -11,16 +11,18 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-debug-apk:
-    name: Assemble Debug APK (Java 17)
+    name: Assemble APK & Publish OTA Release (Java 17)
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout source code
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 10
 
       - name: Set up JDK 17 (Temurin)
         uses: actions/setup-java@v6
@@ -45,6 +47,8 @@ jobs:
         run: chmod +x ./gradlew
 
       - name: Build Debug APK
+        env:
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
         run: ./gradlew assembleDebug --no-daemon --stacktrace
 
       - name: Upload app-debug.apk Artifact
@@ -54,3 +58,22 @@ jobs:
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
+
+      - name: Publish Direct APK to GitHub Releases (OTA Auto-Update)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_NUM: ${{ github.run_number }}
+        run: |
+          VERSION_CODE=$((100 + RUN_NUM))
+          TAG_NAME="v1.1.${RUN_NUM}"
+          APK_FILENAME="ScreenTranslator-${TAG_NAME}.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$APK_FILENAME"
+
+          COMMIT_LOG=$(git log -n 3 --pretty=format:"• %s" || echo "• Bản cập nhật mới")
+          NOTES=$(printf "Phiên bản cập nhật OTA tự động cho Screen Translator.\n\nThay đổi gần nhất:\n%s\n\n[versionCode:%s]" "$COMMIT_LOG" "$VERSION_CODE")
+
+          gh release delete "$TAG_NAME" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$TAG_NAME" "$APK_FILENAME" \
+            --title "Screen Translator ${TAG_NAME} (Build ${VERSION_CODE})" \
+            --notes "$NOTES" \
+            --latest
