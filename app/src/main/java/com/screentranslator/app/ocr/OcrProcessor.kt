@@ -41,7 +41,8 @@ data class ComicTextCluster(
     val boundingBox: Rect,
     val backgroundColor: Int,
     val textColor: Int,
-    val sourceTextSizePx: Float
+    val sourceTextSizePx: Float,
+    val isParagraphLeftAligned: Boolean = false
 )
 
 /**
@@ -198,17 +199,19 @@ class OcrProcessor {
             val combinedText = mergeBubbleLinesInReadingOrder(group, script)
             if (combinedText.isBlank()) return@mapNotNull null
 
-            val unionRect = computeUnionRect(group, origW, origH)
+            val sourceFontPx = estimateClusterSourceFontSizePx(group, script)
+            val unionRect = computeUnionRect(group, origW, origH, sourceFontPx)
             val bgColor = sampleBorderBackgroundColor(fullScreenBitmap, unionRect)
             val fgColor = pickContrastingTextColor(bgColor)
-            val sourceFontPx = estimateClusterSourceFontSizePx(group, script)
+            val isWideParagraph = group.size >= 3 && unionRect.width() >= (origW * 0.52f)
 
             ComicTextCluster(
                 combinedText = combinedText,
                 boundingBox = unionRect,
                 backgroundColor = bgColor,
                 textColor = fgColor,
-                sourceTextSizePx = sourceFontPx
+                sourceTextSizePx = sourceFontPx,
+                isParagraphLeftAligned = isWideParagraph
             )
         }
     }
@@ -230,7 +233,7 @@ class OcrProcessor {
     }
 
     /**
-     * Ước lượng chính xác kích thước phông chữ gốc (px) của một bóng thoại từ các dòng/cột bên trong.
+     * Ước lượng sát độ lớn phông chữ gốc (px) để chữ dịch tiếng Việt có kích thước tương đương chữ gốc.
      */
     private fun estimateClusterSourceFontSizePx(
         group: List<AtomicTextUnit>,
@@ -244,8 +247,8 @@ class OcrProcessor {
             if (isVerticalCjk) unit.rect.width() else unit.rect.height()
         }.filter { it >= 10 }
 
-        val medianScale = computeMedianInt(glyphScales).coerceAtLeast(18)
-        return (medianScale * 0.82f).coerceAtLeast(14f)
+        val medianScale = computeMedianInt(glyphScales).coerceAtLeast(20)
+        return (medianScale * 0.92f).coerceAtLeast(16f)
     }
 
     private fun computeMedianInt(values: List<Int>): Int {
@@ -464,7 +467,8 @@ class OcrProcessor {
     private fun computeUnionRect(
         group: List<AtomicTextUnit>,
         bmpWidth: Int,
-        bmpHeight: Int
+        bmpHeight: Int,
+        sourceFontPx: Float
     ): Rect {
         var left = Int.MAX_VALUE
         var top = Int.MAX_VALUE
@@ -478,12 +482,13 @@ class OcrProcessor {
             bottom = max(bottom, u.rect.bottom)
         }
 
-        val pad = 4
+        val padX = (sourceFontPx * 0.16f).roundToInt().coerceIn(5, 14)
+        val padY = (sourceFontPx * 0.18f).roundToInt().coerceIn(5, 14)
         return Rect(
-            (left - pad).coerceIn(0, bmpWidth),
-            (top - pad).coerceIn(0, bmpHeight),
-            (right + pad).coerceIn(0, bmpWidth),
-            (bottom + pad).coerceIn(0, bmpHeight)
+            (left - padX).coerceIn(0, bmpWidth),
+            (top - padY).coerceIn(0, bmpHeight),
+            (right + padX).coerceIn(0, bmpWidth),
+            (bottom + padY).coerceIn(0, bmpHeight)
         )
     }
 

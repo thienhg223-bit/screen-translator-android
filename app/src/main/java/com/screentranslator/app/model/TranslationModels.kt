@@ -251,7 +251,8 @@ data class TranslatedTextOverlay(
     val boundingBox: Rect,
     val backgroundColor: Int = Color.WHITE,
     val textColor: Int = Color.BLACK,
-    val sourceTextSizePx: Float = 0f
+    val sourceTextSizePx: Float = 0f,
+    val isParagraphLeftAligned: Boolean = false
 )
 
 /**

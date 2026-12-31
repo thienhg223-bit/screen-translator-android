@@ -11,6 +11,7 @@ import android.os.Build
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
+import android.util.DisplayMetrics
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -20,12 +21,16 @@ import com.screentranslator.app.model.TranslationMode
 import kotlin.math.max
 
 /**
- * Lớp phủ vẽ kết quả dịch trực tiếp ĐÈ LÊN CHỮ GỐC cho cả Video Mode và Comic Mode:
- * - Cỡ chữ dịch bám sát độ lớn phông chữ gốc (sourceTextSizePx), không phóng to lố hay bay nhảy lung tung.
- * - Bắt buộc bật cờ FLAG_NOT_TOUCHABLE và FLAG_NOT_FOCUSABLE để người dùng chạm, cuộn trang web
- *   hoặc bấm Play/Pause video xuyên 100% qua lớp chữ dịch.
+ * Lớp phủ vẽ kết quả dịch trực tiếp ĐÈ KHÍT 1:1 LÊN CHỮ GỐC cho cả Video Mode, Audio Mode và Comic Mode:
+ * - Cửa sổ phủ toàn bộ màn hình vật lý từ (0, 0) (fitInsetsTypes = 0 + FLAG_LAYOUT_IN_SCREEN + FLAG_LAYOUT_NO_LIMITS)
+ *   nên tọa độ pixel khớp tuyệt đối 1:1 với khung hình MediaProjection, không bị lệch theo chiều cao Status Bar.
+ * - Cỡ chữ dịch bám sát độ lớn phông chữ gốc (sourceTextSizePx); đoạn văn web dài tự căn lề trái,
+ *   tiêu đề & bóng thoại ngắn tự căn giữa.
+ * - Bắt buộc bật cờ FLAG_NOT_TOUCHABLE và FLAG_NOT_FOCUSABLE để thao tác chạm/cuộn xuyên 100%.
  */
 class OverlayCanvasView(context: Context) : View(context) {
+
+    private val windowManager = context.getSystemService(WindowManager::class.java)
 
     private var currentMode: TranslationMode = TranslationMode.SUBTITLE
     private var subtitleOverlay: TranslatedTextOverlay? = null
@@ -37,12 +42,12 @@ class OverlayCanvasView(context: Context) : View(context) {
     private val reusableRectF = RectF()
 
     private val subtitleBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(232, 10, 14, 23) // Nền tối mờ che sạch phụ đề gốc bên dưới
+        color = Color.argb(236, 10, 14, 23)
         style = Paint.Style.FILL
     }
 
     private val audioSubtitleBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(196, 8, 12, 20) // Nền phụ đề phim điện ảnh dịu mắt
+        color = Color.argb(196, 8, 12, 20)
         style = Paint.Style.FILL
     }
 
@@ -81,9 +86,6 @@ class OverlayCanvasView(context: Context) : View(context) {
         }
     }
 
-    /**
-     * Cập nhật phụ đề Video Mode kèm đúng khung tọa độ & cỡ phông chữ gốc để vẽ đè trực tiếp lên chữ gốc.
-     */
     fun updateSubtitleOverlay(overlay: TranslatedTextOverlay?) {
         if (subtitleOverlay != overlay) {
             subtitleOverlay = overlay
@@ -91,9 +93,6 @@ class OverlayCanvasView(context: Context) : View(context) {
         }
     }
 
-    /**
-     * Cập nhật câu phụ đề dịch trực tiếp từ giọng nói trong phim (Chế độ Nghe phim).
-     */
     fun updateAudioSubtitle(translatedText: String?) {
         val cleaned = translatedText?.trim()?.takeIf { it.isNotEmpty() }
         if (liveAudioSubtitle != cleaned) {
@@ -128,10 +127,22 @@ class OverlayCanvasView(context: Context) : View(context) {
         super.onDraw(canvas)
         if (width <= 0 || height <= 0) return
 
-        // Xác định độ lệch thực tế của cửa sổ lớp phủ so với gốc (0, 0) màn hình vật lý
-        getLocationOnScreen(windowLocationOnScreen)
-        val offsetX = windowLocationOnScreen[0]
-        val offsetY = windowLocationOnScreen[1]
+        // Kiểm tra xem Canvas có đang phủ toàn màn hình vật lý (0,0 -> realW,realH) hay không.
+        // Trên một số ROM (ColorOS/HyperOS), getLocationOnScreen() báo sai offsetY = statusBarHeight
+        // dù cửa sổ FLAG_LAYOUT_IN_SCREEN đã vẽ từ đỉnh y = 0 -> dẫn tới lệch lên trên ~90px.
+        val (realW, realH) = queryRealScreenSize()
+        val coversFullPhysicalScreen = width >= realW - 4 && height >= realH - 4
+
+        val offsetX: Int
+        val offsetY: Int
+        if (coversFullPhysicalScreen) {
+            offsetX = 0
+            offsetY = 0
+        } else {
+            getLocationOnScreen(windowLocationOnScreen)
+            offsetX = windowLocationOnScreen[0]
+            offsetY = windowLocationOnScreen[1]
+        }
 
         when (currentMode) {
             TranslationMode.SUBTITLE -> drawSubtitleInPlaceOverSource(canvas, offsetX, offsetY)
@@ -142,13 +153,8 @@ class OverlayCanvasView(context: Context) : View(context) {
         drawTransientStatusIfNeeded(canvas)
     }
 
-    /**
-     * Audio Mode (Nghe phim): Vẽ thanh phụ đề điện ảnh cố định ở cạnh dưới màn hình,
-     * tự thích ứng màn hình ngang/dọc, hiển thị tối đa 3 dòng gần nhất để không che mặt diễn viên.
-     */
     private fun drawLiveAudioMovieSubtitle(canvas: Canvas) {
         val raw = liveAudioSubtitle ?: return
-        // Nếu câu thoại quá dài, giữ ~140 ký tự cuối cùng (phần diễn viên đang nói hiện tại)
         val text = if (raw.length > 140) "…" + raw.takeLast(138).trimStart() else raw
 
         val isLandscape = width > height
@@ -185,10 +191,6 @@ class OverlayCanvasView(context: Context) : View(context) {
         canvas.restore()
     }
 
-    /**
-     * Video Mode: Vẽ chữ phụ đề sau dịch ĐÈ TRỰC TIẾP LÊN ĐÚNG TỌA ĐỘ CHỮ GỐC
-     * với độ lớn phông chữ bằng đúng phông chữ gốc (không nhảy lên/xuống lung tung).
-     */
     private fun drawSubtitleInPlaceOverSource(
         canvas: Canvas,
         windowOffsetX: Int,
@@ -205,10 +207,9 @@ class OverlayCanvasView(context: Context) : View(context) {
         val origWidth = (origRight - origLeft).coerceAtLeast(dp(40f))
         val origHeight = (origBottom - origTop).coerceAtLeast(dp(18f))
 
-        // Cỡ chữ mục tiêu = đúng cỡ chữ gốc đo từ OCR (giới hạn an toàn trong 11sp..28sp)
         val targetSizePx = item.sourceTextSizePx
             .takeIf { it > 0f }
-            ?.coerceIn(sp(11f), sp(28f))
+            ?.coerceIn(sp(11f), sp(32f))
             ?: sp(15f)
 
         val padH = dp(8f)
@@ -216,7 +217,6 @@ class OverlayCanvasView(context: Context) : View(context) {
         val screenMargin = dp(12f)
         val maxAllowedBoxWidth = (width - screenMargin * 2).coerceAtLeast(dp(120f))
 
-        // Ưu tiên chiều rộng đủ chứa bản dịch tiếng Việt ở đúng cỡ chữ gốc (tối thiểu bằng đúng chiều rộng chữ gốc để che kín)
         subtitleTextPaint.textSize = targetSizePx
         val singleLineMeasuredW = subtitleTextPaint.measureText(text)
         val desiredTextW = max(origWidth, singleLineMeasuredW).coerceAtMost(maxAllowedBoxWidth - padH * 2)
@@ -225,18 +225,14 @@ class OverlayCanvasView(context: Context) : View(context) {
             text = text,
             paint = subtitleTextPaint,
             availWidth = desiredTextW.toInt().coerceAtLeast(24),
-            maxHeight = (origHeight * 1.95f + dp(12f)).toInt().coerceAtLeast(dp(28f).toInt()),
+            maxHeight = (origHeight * 2.1f + dp(12f)).toInt().coerceAtLeast(dp(28f).toInt()),
             targetSizePx = targetSizePx,
             minSizePx = sp(10.5f),
+            alignment = Layout.Alignment.ALIGN_CENTER,
             lineSpacingMultiplier = 1.04f
         )
 
-        var maxLineWidth = 0f
-        for (i in 0 until layout.lineCount) {
-            maxLineWidth = max(maxLineWidth, layout.getLineWidth(i))
-        }
-
-        // Hộp che nền tối ôm khít chữ gốc (ít nhất che kín toàn bộ chữ gốc bên dưới)
+        val maxLineWidth = maxLineWidthOf(layout)
         val boxW = max(origWidth + padH * 2, maxLineWidth + padH * 2).coerceAtMost(maxAllowedBoxWidth)
         val boxH = max(origHeight + padV * 2, layout.height + padV * 2)
 
@@ -258,9 +254,11 @@ class OverlayCanvasView(context: Context) : View(context) {
     }
 
     /**
-     * Comic Mode: Vẽ đè khít lên từng Rect chữ gốc với nền cùng màu viền bóng thoại
-     * và cỡ chữ bằng đúng độ lớn phông chữ gốc (chỉ thu nhỏ vừa đủ nếu câu tiếng Việt dài hơn khung,
-     * KHÔNG phóng to lố hơn chữ gốc).
+     * Comic & Web Page Mode:
+     * - Vẽ hộp nền đục 100% ĐÈ CHÍNH XÁC 1:1 lên tọa độ chữ gốc.
+     * - Giữ nguyên kích thước phông chữ gốc (chỉ thu nhỏ khi thực sự vượt quá chiều cao/rộng cho phép).
+     * - Đoạn văn web dài nhiều dòng tự căn lề TRÁI và bắt đầu từ mép trên giống trang gốc;
+     *   tiêu đề ngắn & bóng thoại truyện tranh tự căn GIỮA.
      */
     private fun drawComicInPlaceOverSource(
         canvas: Canvas,
@@ -271,7 +269,7 @@ class OverlayCanvasView(context: Context) : View(context) {
 
         val cornerRadius = dp(4f)
         val innerPad = dp(2f)
-        val minTextPx = sp(8f)
+        val minTextPx = sp(9f)
 
         for (item in comicOverlays) {
             val localLeft = (item.boundingBox.left - windowOffsetX).toFloat()
@@ -279,48 +277,82 @@ class OverlayCanvasView(context: Context) : View(context) {
             val localRight = (item.boundingBox.right - windowOffsetX).toFloat()
             val localBottom = (item.boundingBox.bottom - windowOffsetY).toFloat()
 
-            reusableRectF.set(localLeft, localTop, localRight, localBottom)
-            if (reusableRectF.width() < dp(12f) || reusableRectF.height() < dp(10f)) continue
-
-            // 1. Che sạch chữ gốc bằng đúng màu nền của bóng thoại
-            comicBoxFillPaint.color = item.backgroundColor
-            canvas.drawRoundRect(reusableRectF, cornerRadius, cornerRadius, comicBoxFillPaint)
-
-            // 2. Vẽ chữ tiếng Việt với cỡ chữ bám sát cỡ chữ gốc (sourceTextSizePx)
-            val availWidth = (reusableRectF.width() - innerPad * 2).toInt().coerceAtLeast(14)
-            val availHeight = (reusableRectF.height() - innerPad * 2).toInt().coerceAtLeast(12)
+            val baseW = localRight - localLeft
+            val baseH = localBottom - localTop
+            if (baseW < dp(12f) || baseH < dp(10f)) continue
 
             val targetSizePx = item.sourceTextSizePx
                 .takeIf { it > 0f }
-                ?.coerceIn(minTextPx, sp(24f))
-                ?: sp(13f)
+                ?.coerceIn(minTextPx, sp(34f))
+                ?: sp(14f)
+
+            val alignment = if (item.isParagraphLeftAligned) {
+                Layout.Alignment.ALIGN_NORMAL
+            } else {
+                Layout.Alignment.ALIGN_CENTER
+            }
+
+            // Cho phép chiều cao hộp mở rộng nhẹ ~18% để chữ tiếng Việt có dấu (Đ, Ộ, Ặ...) không bị ép bóp nhỏ
+            val maxFitHeight = (baseH * 1.18f + dp(4f)).toInt().coerceAtLeast(dp(16f).toInt())
+            val availWidth = (baseW - innerPad * 2).toInt().coerceAtLeast(16)
 
             comicTextPaint.color = item.textColor
+            comicTextPaint.typeface = if (!item.isParagraphLeftAligned && baseH <= targetSizePx * 1.8f) {
+                Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            } else {
+                Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+            }
+
             val fittedLayout = fitTextAtSourceSize(
                 text = item.translatedText,
                 paint = comicTextPaint,
                 availWidth = availWidth,
-                maxHeight = availHeight,
+                maxHeight = maxFitHeight,
                 targetSizePx = targetSizePx,
                 minSizePx = minTextPx,
-                lineSpacingMultiplier = 0.96f
+                alignment = alignment,
+                lineSpacingMultiplier = if (item.isParagraphLeftAligned) 1.05f else 0.98f
             )
 
+            // Nếu chữ dịch cao hơn một chút (do dấu tiếng Việt) -> mở rộng hộp nền bao kín để chữ rõ đẹp
+            val drawHeight = max(baseH, fittedLayout.height + innerPad * 2)
+            val drawTop = if (item.isParagraphLeftAligned) {
+                localTop
+            } else {
+                (localTop + localBottom - drawHeight) * 0.5f
+            }
+
+            reusableRectF.set(
+                localLeft.coerceIn(0f, width.toFloat()),
+                drawTop.coerceIn(0f, height.toFloat()),
+                localRight.coerceIn(0f, width.toFloat()),
+                (drawTop + drawHeight).coerceIn(0f, height.toFloat())
+            )
+
+            // 1. Che sạch 100% chữ gốc bên dưới bằng nền đục trùng màu nền gốc
+            comicBoxFillPaint.color = Color.rgb(
+                Color.red(item.backgroundColor),
+                Color.green(item.backgroundColor),
+                Color.blue(item.backgroundColor)
+            )
+            canvas.drawRoundRect(reusableRectF, cornerRadius, cornerRadius, comicBoxFillPaint)
+
+            // 2. Vẽ chữ tiếng Việt khớp đúng vị trí và bố cục chữ gốc
             canvas.save()
             canvas.clipRect(reusableRectF)
             val textX = reusableRectF.left + innerPad
-            val extraY = ((availHeight - fittedLayout.height) * 0.5f).coerceAtLeast(0f)
-            val textY = reusableRectF.top + innerPad + extraY
+            val textY = if (item.isParagraphLeftAligned) {
+                reusableRectF.top + innerPad
+            } else {
+                val extraY = ((reusableRectF.height() - innerPad * 2 - fittedLayout.height) * 0.5f).coerceAtLeast(0f)
+                reusableRectF.top + innerPad + extraY
+            }
             canvas.translate(textX, textY)
             fittedLayout.draw(canvas)
             canvas.restore()
         }
     }
 
-    /**
-     * Ưu tiên giữ nguyên độ lớn phông chữ gốc (targetSizePx).
-     * Chỉ thu nhỏ dần khi văn bản dịch quá dài vượt quá khung chứa, tuyệt đối không phóng to vượt quá chữ gốc.
-     */
     private fun fitTextAtSourceSize(
         text: String,
         paint: TextPaint,
@@ -328,22 +360,21 @@ class OverlayCanvasView(context: Context) : View(context) {
         maxHeight: Int,
         targetSizePx: Float,
         minSizePx: Float,
+        alignment: Layout.Alignment,
         lineSpacingMultiplier: Float
     ): StaticLayout {
-        // Thử ngay cỡ chữ gốc trước (nhanh nhất & giữ đúng 100% cỡ chữ gốc khi vừa khung)
         paint.textSize = targetSizePx
         val initialLayout = buildStaticLayout(
             text = text,
             paint = paint,
             width = availWidth,
-            alignment = Layout.Alignment.ALIGN_CENTER,
+            alignment = alignment,
             lineSpacingMultiplier = lineSpacingMultiplier
         )
-        if (initialLayout.height <= maxHeight && maxLineWidthOf(initialLayout) <= availWidth + 1f) {
+        if (initialLayout.height <= maxHeight && maxLineWidthOf(initialLayout) <= availWidth + 1.5f) {
             return initialLayout
         }
 
-        // Nếu bản dịch dài hơn hộp chữ gốc -> tìm kiếm nhị phân từ minSizePx đến targetSizePx để vừa khít
         var low = minSizePx
         var high = targetSizePx
         var bestLayout: StaticLayout? = null
@@ -355,10 +386,10 @@ class OverlayCanvasView(context: Context) : View(context) {
                 text = text,
                 paint = paint,
                 width = availWidth,
-                alignment = Layout.Alignment.ALIGN_CENTER,
+                alignment = alignment,
                 lineSpacingMultiplier = lineSpacingMultiplier
             )
-            if (candidate.height <= maxHeight && maxLineWidthOf(candidate) <= availWidth + 1f) {
+            if (candidate.height <= maxHeight && maxLineWidthOf(candidate) <= availWidth + 1.5f) {
                 bestLayout = candidate
                 low = mid
             } else {
@@ -373,8 +404,8 @@ class OverlayCanvasView(context: Context) : View(context) {
             text = text,
             paint = paint,
             width = availWidth,
-            alignment = Layout.Alignment.ALIGN_CENTER,
-            lineSpacingMultiplier = 0.92f
+            alignment = alignment,
+            lineSpacingMultiplier = 0.94f
         )
     }
 
@@ -404,7 +435,7 @@ class OverlayCanvasView(context: Context) : View(context) {
         val pillW = (lineW.toInt() + padH * 2).coerceAtMost(maxW)
         val pillH = layout.height + padV * 2
         val left = (width - pillW) / 2f
-        val top = dp(42f)
+        val top = dp(48f)
 
         reusableRectF.set(left, top, left + pillW, top + pillH)
         canvas.drawRoundRect(reusableRectF, dp(20f), dp(20f), statusBgPaint)
@@ -430,6 +461,17 @@ class OverlayCanvasView(context: Context) : View(context) {
             .build()
     }
 
+    private fun queryRealScreenSize(): Pair<Int, Int> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = windowManager.currentWindowMetrics.bounds
+            bounds.width() to bounds.height()
+        } else {
+            @Suppress("DEPRECATION")
+            val dm = DisplayMetrics().also { windowManager.defaultDisplay.getRealMetrics(it) }
+            dm.widthPixels to dm.heightPixels
+        }
+    }
+
     private fun dp(value: Float): Float =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, resources.displayMetrics)
 
@@ -438,8 +480,9 @@ class OverlayCanvasView(context: Context) : View(context) {
 
     companion object {
         /**
-         * Tạo LayoutParams chuẩn cho lớp hiển thị chữ dịch:
-         * Bắt buộc bật FLAG_NOT_TOUCHABLE và FLAG_NOT_FOCUSABLE để thao tác chạm/cuộn xuyên 100% qua lớp phủ.
+         * Tạo LayoutParams phủ kín 100% màn hình vật lý (từ pixel 0,0 tới đáy màn hình,
+         * tắt fitInsetsTypes trên Android 11+) và bật FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE
+         * để tọa độ đè khít 1:1 với chữ gốc mà vẫn chạm/cuộn xuyên qua hoàn toàn.
          */
         fun createWindowLayoutParams(): WindowManager.LayoutParams {
             return WindowManager.LayoutParams(
@@ -448,13 +491,19 @@ class OverlayCanvasView(context: Context) : View(context) {
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
+                x = 0
+                y = 0
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     layoutInDisplayCutoutMode =
                         WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    fitInsetsTypes = 0
                 }
             }
         }

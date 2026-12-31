@@ -588,7 +588,8 @@ class ScreenTranslateService :
                                 boundingBox = cluster.boundingBox,
                                 backgroundColor = cluster.backgroundColor,
                                 textColor = cluster.textColor,
-                                sourceTextSizePx = cluster.sourceTextSizePx
+                                sourceTextSizePx = cluster.sourceTextSizePx,
+                                isParagraphLeftAligned = cluster.isParagraphLeftAligned
                             )
                         }
 
