@@ -48,6 +48,7 @@ import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -145,6 +146,9 @@ fun MainScreen(
     var hasNotificationPermission by remember {
         mutableStateOf(checkNotificationPermission(context))
     }
+    var hasRecordAudioPermission by remember {
+        mutableStateOf(checkRecordAudioPermission(context))
+    }
     var pendingInstallApkFile by remember {
         mutableStateOf<File?>(null)
     }
@@ -188,6 +192,7 @@ fun MainScreen(
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasOverlayPermission = Settings.canDrawOverlays(context)
                 hasNotificationPermission = checkNotificationPermission(context)
+                hasRecordAudioPermission = checkRecordAudioPermission(context)
                 viewModel.refreshDownloadedModels()
 
                 val pendingFile = pendingInstallApkFile
@@ -218,6 +223,19 @@ fun MainScreen(
         hasNotificationPermission = granted || checkNotificationPermission(context)
     }
 
+    val recordAudioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasRecordAudioPermission = granted || checkRecordAudioPermission(context)
+        if (!hasRecordAudioPermission) {
+            Toast.makeText(
+                context,
+                "Cần quyền Micro để sử dụng chế độ Nghe phim (dịch giọng nói).",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
     // Launcher xin quyền chụp màn hình MediaProjection chuẩn Android 10–14+
     val mediaProjectionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -231,7 +249,7 @@ fun MainScreen(
             )
             Toast.makeText(
                 context,
-                "Đã bật dịch màn hình! Hãy mở Video hoặc Truyện tranh để sử dụng nút nổi.",
+                "Đã bật dịch màn hình! Hãy mở Phim hoặc Truyện tranh để dùng nút nổi.",
                 Toast.LENGTH_SHORT
             ).show()
         } else {
@@ -259,6 +277,13 @@ fun MainScreen(
                 Toast.LENGTH_LONG
             ).show()
             openOverlayPermissionScreen()
+        } else if (uiState.translationMode == TranslationMode.AUDIO && !checkRecordAudioPermission(context)) {
+            Toast.makeText(
+                context,
+                "Vui lòng cấp quyền Micro để ứng dụng nghe giọng nói trong phim.",
+                Toast.LENGTH_LONG
+            ).show()
+            recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         } else {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission) {
                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -334,11 +359,15 @@ fun MainScreen(
             PermissionChecklistCard(
                 hasOverlayPermission = hasOverlayPermission,
                 hasNotificationPermission = hasNotificationPermission,
+                hasRecordAudioPermission = hasRecordAudioPermission,
                 onRequestOverlay = openOverlayPermissionScreen,
                 onRequestNotification = {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                     }
+                },
+                onRequestRecordAudio = {
+                    recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                 }
             )
 
@@ -613,8 +642,10 @@ private fun ServiceStatusBanner(uiState: MainUiState) {
 private fun PermissionChecklistCard(
     hasOverlayPermission: Boolean,
     hasNotificationPermission: Boolean,
+    hasRecordAudioPermission: Boolean,
     onRequestOverlay: () -> Unit,
-    onRequestNotification: () -> Unit
+    onRequestNotification: () -> Unit,
+    onRequestRecordAudio: () -> Unit
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -629,10 +660,19 @@ private fun PermissionChecklistCard(
             PermissionRow(
                 icon = Icons.Rounded.Layers,
                 title = "Vẽ đè lên ứng dụng khác",
-                subtitle = "Hiển thị nút điều khiển nổi, khung phụ đề ROI và lớp chữ truyện tranh",
+                subtitle = "Hiển thị nút điều khiển nổi, khung phụ đề ROI và lớp chữ dịch",
                 isGranted = hasOverlayPermission,
                 actionLabel = "Cấp quyền",
                 onActionClick = onRequestOverlay
+            )
+
+            PermissionRow(
+                icon = Icons.Rounded.Mic,
+                title = "Thu âm / Micro (Cho chế độ Nghe phim)",
+                subtitle = "Cho phép nghe giọng nói trực tiếp trong phim (kể cả khi đeo tai nghe) để dịch phụ đề",
+                isGranted = hasRecordAudioPermission,
+                actionLabel = "Cho phép",
+                onActionClick = onRequestRecordAudio
             )
 
             PermissionRow(
@@ -661,7 +701,7 @@ private fun PermissionChecklistCard(
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Quyền chụp màn hình (MediaProjection)",
+                        text = "Quyền chụp màn hình & âm thanh (MediaProjection)",
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -768,16 +808,23 @@ private fun TranslationModeSelector(
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         ModeOptionCard(
+            icon = Icons.Rounded.Mic,
+            title = "Chế độ Nghe phim (Không cần phụ đề gốc)",
+            description = "Tự động nghe giọng nói diễn viên trong phim (hỗ trợ Tiếng trong máy cho tai nghe & Micro loa ngoài) và dịch streaming thành phụ đề tốc độ cao.",
+            selected = selectedMode == TranslationMode.AUDIO,
+            onClick = { onSelectMode(TranslationMode.AUDIO) }
+        )
+        ModeOptionCard(
             icon = Icons.Rounded.Subtitles,
-            title = "Chế độ Video (Subtitle Mode)",
-            description = "Đặt khung vùng phụ đề (ROI) kéo thả/co giãn 4 góc. Tự động quét ~1.3 lần/giây, bỏ qua câu trùng > 85% và hiển thị thanh phụ đề nền đen mờ cố định.",
+            title = "Chế độ Video (Dịch phụ đề có sẵn)",
+            description = "Đặt khung ROI vào vùng phụ đề chữ có sẵn. Quét nhanh ~450ms/nhịp và vẽ chữ dịch đè khít lên chữ gốc với cỡ phông tương đương.",
             selected = selectedMode == TranslationMode.SUBTITLE,
             onClick = { onSelectMode(TranslationMode.SUBTITLE) }
         )
         ModeOptionCard(
             icon = Icons.AutoMirrored.Rounded.MenuBook,
             title = "Chế độ Truyện tranh (Comic Mode)",
-            description = "Bấm \"Dịch trang này\" trên nút nổi để quét toàn màn hình, gom nhóm bóng thoại (cả chữ ngang & chữ dọc Manga) và vẽ đè chữ dịch auto-size.",
+            description = "Bấm \"Dịch trang này\" trên nút nổi để quét nhanh toàn màn hình, gom nhóm bóng thoại và vẽ đè chữ dịch đúng kích thước chữ gốc.",
             selected = selectedMode == TranslationMode.COMIC,
             onClick = { onSelectMode(TranslationMode.COMIC) }
         )
@@ -1426,4 +1473,11 @@ private fun checkNotificationPermission(context: Context): Boolean {
     } else {
         true
     }
+}
+
+private fun checkRecordAudioPermission(context: Context): Boolean {
+    return ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.RECORD_AUDIO
+    ) == PackageManager.PERMISSION_GRANTED
 }

@@ -128,6 +128,11 @@ class ScreenCaptureManager(
     }
 
     /**
+     * Cung cấp đối tượng MediaProjection đang hoạt động cho AudioPlaybackCapture (Chế độ Nghe phim).
+     */
+    fun getMediaProjection(): MediaProjection? = mediaProjection
+
+    /**
      * Chụp toàn màn hình (dùng cho Comic Mode).
      * Trả về một bản copy Bitmap độc lập để caller tự gọi recycle() sau khi OCR & lấy màu nền xong.
      */

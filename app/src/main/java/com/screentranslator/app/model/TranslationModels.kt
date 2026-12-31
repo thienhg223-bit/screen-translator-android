@@ -6,11 +6,25 @@ import com.google.mlkit.nl.translate.TranslateLanguage
 import java.util.Locale
 
 /**
- * Hai chế độ dịch chuyên biệt của ứng dụng.
+ * Ba chế độ dịch chuyên biệt của ứng dụng:
+ * - SUBTITLE: Quét OCR phụ đề chữ có sẵn trong video (vùng ROI).
+ * - AUDIO: Tự nghe giọng nói nhân vật trong phim (không cần phụ đề gốc) -> dịch trực tiếp ra phụ đề.
+ * - COMIC: Quét toàn trang truyện tranh, gom nhóm bóng thoại & vẽ chữ dịch đè lên khung gốc.
  */
 enum class TranslationMode(val displayNameVi: String) {
     SUBTITLE("Chế độ Video (Phụ đề)"),
+    AUDIO("Chế độ Nghe phim (Giọng nói)"),
     COMIC("Chế độ Truyện tranh")
+}
+
+/**
+ * Nguồn thu âm thanh cho chế độ Nghe phim (Voice Subtitle):
+ * - INTERNAL_PLAYBACK: Thu trực tiếp tiếng bên trong phim (Android 13+, dùng được cả khi đeo tai nghe).
+ * - MICROPHONE: Thu qua Micro loa ngoài (tương thích mọi máy & mọi app kể cả app chặn DRM).
+ */
+enum class AudioCaptureSource(val labelVi: String) {
+    INTERNAL_PLAYBACK("🎧 Tiếng trong máy"),
+    MICROPHONE("🎤 Micro (Loa ngoài)")
 }
 
 /**
@@ -165,6 +179,30 @@ object LanguageCatalog {
             TranslateLanguage.JAPANESE -> OcrScript.JAPANESE
             TranslateLanguage.KOREAN -> OcrScript.KOREAN
             else -> OcrScript.LATIN
+        }
+    }
+
+    /**
+     * Chuyển mã ngôn ngữ ML Kit (en, ja, ko, zh, vi...) sang mã BCP-47 chuẩn cho SpeechRecognizer.
+     */
+    fun resolveSpeechLocaleTag(langCode: String): String {
+        return when (langCode.lowercase(Locale.ROOT)) {
+            "en" -> "en-US"
+            "ja" -> "ja-JP"
+            "ko" -> "ko-KR"
+            "zh" -> "zh-CN"
+            "vi" -> "vi-VN"
+            "fr" -> "fr-FR"
+            "es" -> "es-ES"
+            "de" -> "de-DE"
+            "ru" -> "ru-RU"
+            "th" -> "th-TH"
+            "id" -> "id-ID"
+            "it" -> "it-IT"
+            "pt" -> "pt-BR"
+            "hi" -> "hi-IN"
+            "ar" -> "ar-SA"
+            else -> langCode.lowercase(Locale.ROOT)
         }
     }
 

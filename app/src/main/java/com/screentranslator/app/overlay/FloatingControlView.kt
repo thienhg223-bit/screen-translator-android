@@ -47,6 +47,7 @@ class FloatingControlView(
     interface Callbacks {
         fun onToggleVideoTranslation()
         fun onToggleRoiLock()
+        fun onToggleAudioSource()
         fun onTranslateComicPage()
         fun onClearComicOverlay()
         fun onSwitchMode(mode: TranslationMode)
@@ -67,11 +68,16 @@ class FloatingControlView(
     private val menuPanel: LinearLayout
     private val headerLangTitle: TextView
     private val modeVideoBtn: TextView
+    private val modeAudioBtn: TextView
     private val modeComicBtn: TextView
 
     private val videoControlsRow: LinearLayout
     private val toggleTranslateBtn: TextView
     private val toggleRoiLockBtn: TextView
+
+    private val audioControlsRow: LinearLayout
+    private val toggleAudioListenBtn: TextView
+    private val toggleAudioSourceBtn: TextView
 
     private val comicControlsRow: LinearLayout
     private val translatePageBtn: TextView
@@ -168,38 +174,56 @@ class FloatingControlView(
 
         addVerticalSpace(menuPanel, 10f)
 
-        // 2.2 Chuyển đổi Chế độ Video vs Truyện tranh
+        // 2.2 Chuyển đổi 3 Chế độ: Phụ đề Video | Nghe phim (Giọng nói) | Truyện tranh
         val modeRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
-            weightSum = 2f
+            weightSum = 3f
         }
         modeVideoBtn = createPillButton(
-            text = "🎬 Video",
+            text = "🎬 Phụ đề",
             bgColor = Color.rgb(2, 132, 199),
-            textColor = Color.WHITE
+            textColor = Color.WHITE,
+            horizontalPadDp = 6f,
+            fontSizeSp = 11f
         ).apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dpInt(4f)
+                marginEnd = dpInt(3f)
             }
             setOnClickListener { callbacks.onSwitchMode(TranslationMode.SUBTITLE) }
+        }
+        modeAudioBtn = createPillButton(
+            text = "🎙️ Nghe phim",
+            bgColor = Color.rgb(51, 65, 85),
+            textColor = Color.rgb(203, 213, 225),
+            horizontalPadDp = 6f,
+            fontSizeSp = 11f
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dpInt(3f)
+                marginEnd = dpInt(3f)
+            }
+            setOnClickListener { callbacks.onSwitchMode(TranslationMode.AUDIO) }
         }
         modeComicBtn = createPillButton(
             text = "📚 Truyện",
             bgColor = Color.rgb(51, 65, 85),
-            textColor = Color.rgb(203, 213, 225)
+            textColor = Color.rgb(203, 213, 225),
+            horizontalPadDp = 6f,
+            fontSizeSp = 11f
         ).apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dpInt(4f)
+                marginStart = dpInt(3f)
             }
             setOnClickListener { callbacks.onSwitchMode(TranslationMode.COMIC) }
         }
         modeRow.addView(modeVideoBtn)
+        modeRow.addView(modeAudioBtn)
         modeRow.addView(modeComicBtn)
         menuPanel.addView(modeRow)
 
         addVerticalSpace(menuPanel, 10f)
 
-        // 2.3 Cụm nút chuyên biệt cho Chế độ Video (Bật/Tắt dịch + Khóa/Mở ROI)
+        // 2.3 Cụm nút chuyên biệt cho Chế độ Video OCR (Bật/Tắt dịch + Khóa/Mở ROI)
         videoControlsRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
         }
@@ -226,6 +250,37 @@ class FloatingControlView(
         videoControlsRow.addView(toggleTranslateBtn)
         videoControlsRow.addView(toggleRoiLockBtn)
         menuPanel.addView(videoControlsRow)
+
+        // 2.3b Cụm nút chuyên biệt cho Chế độ Nghe phim (Bật/Tắt nghe + Đổi nguồn Tiếng trong máy / Micro)
+        audioControlsRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            visibility = View.GONE
+        }
+        toggleAudioListenBtn = createPillButton(
+            text = "🎙️ Bắt đầu nghe",
+            bgColor = Color.rgb(16, 185, 129),
+            textColor = Color.WHITE
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.15f).apply {
+                marginEnd = dpInt(4f)
+            }
+            setOnClickListener { callbacks.onToggleVideoTranslation() }
+        }
+        toggleAudioSourceBtn = createPillButton(
+            text = "🎧 Trong máy",
+            bgColor = Color.rgb(51, 65, 85),
+            textColor = Color.WHITE,
+            horizontalPadDp = 8f,
+            fontSizeSp = 11.5f
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.05f).apply {
+                marginStart = dpInt(4f)
+            }
+            setOnClickListener { callbacks.onToggleAudioSource() }
+        }
+        audioControlsRow.addView(toggleAudioListenBtn)
+        audioControlsRow.addView(toggleAudioSourceBtn)
+        menuPanel.addView(audioControlsRow)
 
         // 2.4 Cụm nút chuyên biệt cho Chế độ Truyện tranh ("Dịch trang này" + "Xóa lớp dịch")
         comicControlsRow = LinearLayout(context).apply {
@@ -377,31 +432,43 @@ class FloatingControlView(
      */
     fun renderState(state: ServiceRuntimeState) {
         val isVideo = state.mode == TranslationMode.SUBTITLE
+        val isAudio = state.mode == TranslationMode.AUDIO
+        val isComic = state.mode == TranslationMode.COMIC
 
         // Cập nhật màu viền & nhãn trên nút nổi thu gọn
-        bubbleModeBadge.text = if (isVideo) "V" else "C"
+        bubbleModeBadge.text = when (state.mode) {
+            TranslationMode.SUBTITLE -> "V"
+            TranslationMode.AUDIO -> "A"
+            TranslationMode.COMIC -> "C"
+        }
         val ringColor = when {
-            state.isComicBusy || (isVideo && state.isTranslating) -> Color.rgb(16, 185, 129)
+            state.isComicBusy || ((isVideo || isAudio) && state.isTranslating) -> Color.rgb(16, 185, 129)
             state.hasComicOverlayVisible -> Color.rgb(56, 189, 248)
             else -> Color.rgb(148, 163, 184)
         }
         bubbleBgDrawable.setStroke(dpInt(2.5f), ringColor)
         (bubbleModeBadge.background as? GradientDrawable)?.setColor(ringColor)
 
-        // Cập nhật nút chế độ
+        // Cập nhật 3 nút chế độ
         stylePillButton(
             modeVideoBtn,
             bgColor = if (isVideo) Color.rgb(2, 132, 199) else Color.rgb(51, 65, 85),
             textColor = if (isVideo) Color.WHITE else Color.rgb(203, 213, 225)
         )
         stylePillButton(
+            modeAudioBtn,
+            bgColor = if (isAudio) Color.rgb(2, 132, 199) else Color.rgb(51, 65, 85),
+            textColor = if (isAudio) Color.WHITE else Color.rgb(203, 213, 225)
+        )
+        stylePillButton(
             modeComicBtn,
-            bgColor = if (!isVideo) Color.rgb(2, 132, 199) else Color.rgb(51, 65, 85),
-            textColor = if (!isVideo) Color.WHITE else Color.rgb(203, 213, 225)
+            bgColor = if (isComic) Color.rgb(2, 132, 199) else Color.rgb(51, 65, 85),
+            textColor = if (isComic) Color.WHITE else Color.rgb(203, 213, 225)
         )
 
         videoControlsRow.visibility = if (isVideo) View.VISIBLE else View.GONE
-        comicControlsRow.visibility = if (!isVideo) View.VISIBLE else View.GONE
+        audioControlsRow.visibility = if (isAudio) View.VISIBLE else View.GONE
+        comicControlsRow.visibility = if (isComic) View.VISIBLE else View.GONE
 
         if (isVideo) {
             if (state.isTranslating) {
@@ -419,6 +486,15 @@ class FloatingControlView(
                 toggleRoiLockBtn.text = "🔓 Khóa ROI"
                 stylePillButton(toggleRoiLockBtn, Color.rgb(51, 65, 85), Color.WHITE)
             }
+        } else if (isAudio) {
+            if (state.isTranslating) {
+                toggleAudioListenBtn.text = "⏸ Dừng nghe"
+                stylePillButton(toggleAudioListenBtn, Color.rgb(245, 158, 11), Color.rgb(15, 23, 42))
+            } else {
+                toggleAudioListenBtn.text = "🎙️ Bắt đầu nghe"
+                stylePillButton(toggleAudioListenBtn, Color.rgb(16, 185, 129), Color.WHITE)
+            }
+            toggleAudioSourceBtn.text = state.audioCaptureSource.labelVi
         } else {
             translatePageBtn.isEnabled = !state.isComicBusy
             translatePageBtn.text = if (state.isComicBusy) "⏳ Đang quét..." else "📖 Dịch trang này"

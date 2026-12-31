@@ -12,12 +12,23 @@
     <!-- Quyền chạy Foreground Service xuyên suốt từ Android 9 (API 28) đến Android 14+ (API 34+) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+
+    <!-- Quyền thu âm nội bộ phim (AudioPlaybackCapture) hoặc Micro cho chế độ Nghe phim dịch phụ đề -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <!-- Quyền hiển thị thông báo điều khiển Foreground Service trên Android 13+ (API 33+) -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!-- Quyền kích hoạt trình cài đặt gói cập nhật APK trực tiếp từ trong ứng dụng (OTA Update) -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
+    <!-- Bắt buộc trên Android 11+ (API 30+) để truy vấn dịch vụ nhận diện giọng nói hệ thống (Google Speech) -->
+    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+    </queries>
 
     <application
         android:name=".ScreenTranslatorApp"
@@ -48,16 +59,14 @@
         </activity>
 
         <!--
-            Foreground Service chụp màn hình & hiển thị lớp phủ dịch trực tiếp.
-            Bắt buộc khai báo foregroundServiceType="mediaProjection" cho Android 10–14+.
-            Lưu ý trên Android 14+ (API 34+): chỉ được gọi startForeground(..., FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
-            SAU KHI người dùng cấp quyền qua MediaProjectionManager.createScreenCaptureIntent().
+            Foreground Service chụp màn hình, nghe giọng nói phim & hiển thị lớp phủ dịch trực tiếp.
+            Hỗ trợ mediaProjection và microphone (chỉ kích hoạt cờ microphone ở runtime khi đã có quyền RECORD_AUDIO).
         -->
         <service
             android:name=".service.ScreenTranslateService"
             android:enabled="true"
             android:exported="false"
-            android:foregroundServiceType="mediaProjection" />
+            android:foregroundServiceType="mediaProjection|microphone" />
 
         <!-- FileProvider chia sẻ URI an toàn của file APK cập nhật cho Package Installer của Android -->
         <provider

@@ -1,11 +1,13 @@
 package com.screentranslator.app.service
 
+import android.Manifest
 import android.app.Activity
 import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.Rect
@@ -22,8 +24,10 @@ import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.screentranslator.app.R
 import com.screentranslator.app.ScreenTranslatorApp
+import com.screentranslator.app.audio.LiveAudioSpeechManager
 import com.screentranslator.app.capture.ScreenCaptureManager
 import com.screentranslator.app.data.TranslationPreferences
+import com.screentranslator.app.model.AudioCaptureSource
 import com.screentranslator.app.model.LanguageCatalog
 import com.screentranslator.app.model.LanguagePair
 import com.screentranslator.app.model.TranslatedTextOverlay
@@ -43,13 +47,16 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
- * Foreground Service điều phối toàn bộ luồng dịch màn hình tốc độ cao:
- * - Tự động pre-warm OCR & Translator ngay khi bật Service hoặc đổi ngôn ngữ.
- * - Video Mode: quét nhanh ~450ms/nhịp trong ROI, khử trùng > 85%, vẽ chữ dịch đè trực tiếp lên đúng
- *   tọa độ & kích thước chữ gốc.
- * - Comic Mode: downscale OCR + dịch song song toàn bộ bóng thoại cùng lúc, vẽ đè khít đúng cỡ chữ gốc.
+ * Foreground Service điều phối 3 chế độ dịch màn hình tốc độ cao:
+ * 1. Video Mode (OCR): quét ~450ms/nhịp trong ROI, vẽ đè trực tiếp lên đúng tọa độ & cỡ phông chữ gốc.
+ * 2. Audio Mode (Nghe phim): nghe giọng nói trong phim (Tiếng trong máy Android 13+ hoặc Micro) ->
+ *    nhận diện streaming từng cụm từ -> dịch ML Kit on-device ~15ms -> hiện phụ đề phim thời gian thực.
+ * 3. Comic Mode (Truyện tranh): downscale OCR + dịch song song tất cả bóng thoại cùng lúc.
  */
-class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks {
+class ScreenTranslateService :
+    LifecycleService(),
+    FloatingControlView.Callbacks,
+    LiveAudioSpeechManager.Callbacks {
 
     private lateinit var preferences: TranslationPreferences
     private lateinit var windowManager: WindowManager
@@ -57,6 +64,7 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
     private var screenCaptureManager: ScreenCaptureManager? = null
     private var ocrProcessor: OcrProcessor? = null
     private var translatorRepository: TranslatorRepository? = null
+    private var audioSpeechManager: LiveAudioSpeechManager? = null
 
     private var overlayCanvasView: OverlayCanvasView? = null
     private var roiSelectionView: RoiSelectionView? = null
@@ -64,12 +72,14 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
 
     private var videoPollingJob: Job? = null
     private var comicTranslateJob: Job? = null
+    private var audioTranslateJob: Job? = null
     private var transientBannerJob: Job? = null
     private var warmUpJob: Job? = null
 
     private var lastRecognizedSubtitle: String = ""
     private var lastSubtitlePairKey: String = ""
     private var consecutiveEmptyRoiFrames: Int = 0
+    private var isAudioEngineRunning: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
@@ -192,14 +202,18 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
         screenCaptureManager = capture
         ocrProcessor = OcrProcessor()
         translatorRepository = MlKitTranslatorRepository()
+        audioSpeechManager = LiveAudioSpeechManager(applicationContext, this)
 
         attachOverlaysToWindowManager()
 
         val currentState = ServiceStateHolder.state.value
         ServiceStateHolder.setServiceRunning(true)
-        ServiceStateHolder.setTranslating(currentState.mode == TranslationMode.SUBTITLE)
+        // Bật sẵn cho Video Mode và Audio Mode (Nghe phim)
+        ServiceStateHolder.setTranslating(
+            currentState.mode == TranslationMode.SUBTITLE ||
+                currentState.mode == TranslationMode.AUDIO
+        )
 
-        // Khởi động trước OCR + Translator ngay khi bật Service để lượt dịch đầu tiên tức thì
         scheduleEngineWarmUp(
             sourceLangCode = currentState.sourceLanguage.code,
             targetLangCode = currentState.targetLanguage.code
@@ -264,11 +278,14 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
         }
 
         val isVideoMode = state.mode == TranslationMode.SUBTITLE
+        val isAudioMode = state.mode == TranslationMode.AUDIO
+
         roiSelectionView?.apply {
             visibility = if (isVideoMode) View.VISIBLE else View.GONE
             setLocked(state.isRoiLocked)
         }
 
+        // Quản lý vòng lặp Video OCR Mode
         if (isVideoMode && state.isTranslating) {
             ensureVideoPollingLoopRunning()
         } else {
@@ -278,16 +295,95 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
             }
         }
 
+        // Quản lý luồng Nghe phim (Live Audio Mode)
+        if (isAudioMode && state.isTranslating) {
+            val manager = audioSpeechManager
+            if (manager != null) {
+                if (!isAudioEngineRunning) {
+                    isAudioEngineRunning = true
+                    manager.start(
+                        sourceLangCode = state.sourceLanguage.code,
+                        captureSource = state.audioCaptureSource,
+                        mediaProjection = screenCaptureManager?.getMediaProjection()
+                    )
+                } else {
+                    manager.updateConfig(
+                        sourceLangCode = state.sourceLanguage.code,
+                        captureSource = state.audioCaptureSource,
+                        mediaProjection = screenCaptureManager?.getMediaProjection()
+                    )
+                }
+            }
+        } else {
+            if (isAudioEngineRunning) {
+                isAudioEngineRunning = false
+                audioSpeechManager?.stop()
+                audioTranslateJob?.cancel()
+            }
+            if (isAudioMode && !state.isTranslating) {
+                overlayCanvasView?.updateAudioSubtitle(null)
+            }
+        }
+
         refreshForegroundNotification()
     }
 
-    /**
-     * Luồng Chế độ Video (Subtitle Mode) tốc độ cao:
-     * - Chu kỳ quét 450ms (~2.2 lần/giây) cho cảm giác phụ đề đổi gần như tức thì.
-     * - Khi đang vẽ chữ dịch đè lên chữ gốc, ẩn siêu nhanh 34ms đúng khoảnh khắc chụp frame rồi hiện lại ngay
-     *   để chụp sạch chữ gốc bên dưới mà mắt người gần như không thấy chớp.
-     * - Vẽ chữ dịch ĐÈ TRỰC TIẾP LÊN ĐÚNG TỌA ĐỘ & CỠ CHỮ GỐC (không bay nhảy lên xuống).
-     */
+    // ================= LiveAudioSpeechManager.Callbacks (Chế độ Nghe phim) =================
+
+    override fun onTranscriptUpdated(text: String, isFinal: Boolean) {
+        val state = ServiceStateHolder.state.value
+        if (!state.isServiceRunning || state.mode != TranslationMode.AUDIO || !state.isTranslating) {
+            return
+        }
+
+        audioTranslateJob?.cancel()
+        audioTranslateJob = lifecycleScope.launch {
+            // Partial kết quả đang nói -> debounce siêu ngắn 150ms; Final kết thúc câu -> dịch ngay 0ms
+            if (!isFinal) {
+                delay(AUDIO_PARTIAL_DEBOUNCE_MS)
+            }
+
+            val latestState = ServiceStateHolder.state.value
+            val translator = translatorRepository ?: return@launch
+
+            val result = translator.translate(
+                text = text,
+                sourceLangCode = latestState.sourceLanguage.code,
+                targetLangCode = latestState.targetLanguage.code,
+                onDownloadStateChanged = { downloading, msg ->
+                    ServiceStateHolder.setDownloadingModel(downloading, msg)
+                }
+            )
+
+            result.onSuccess { translated ->
+                if (ServiceStateHolder.state.value.mode == TranslationMode.AUDIO &&
+                    ServiceStateHolder.state.value.isTranslating
+                ) {
+                    overlayCanvasView?.updateAudioSubtitle(translated)
+                }
+            }
+        }
+    }
+
+    override fun onStatusChanged(message: String?) {
+        if (!ServiceStateHolder.state.value.isDownloadingModel) {
+            overlayCanvasView?.setStatusBanner(message)
+        }
+    }
+
+    override fun onFallbackToMicrophone(reason: String) {
+        ServiceStateHolder.setAudioCaptureSource(AudioCaptureSource.MICROPHONE)
+        showTemporaryBanner(reason, durationMs = 2800L)
+    }
+
+    override fun onFatalError(message: String) {
+        isAudioEngineRunning = false
+        ServiceStateHolder.setTranslating(false)
+        showTemporaryBanner(message, durationMs = 3600L)
+    }
+
+    // ================= Video Mode (OCR) =================
+
     private fun ensureVideoPollingLoopRunning() {
         if (videoPollingJob?.isActive == true) return
 
@@ -328,7 +424,6 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
 
         val cropScreenRect = roiView.getInnerCropScreenRect()
 
-        // Ẩn siêu ngắn lớp chữ đè đúng lúc lấy khung hình để VirtualDisplay luôn chụp sạch chữ phụ đề gốc bên dưới
         val needTempHide = canvasView.hasActiveSubtitle() && canvasView.visibility == View.VISIBLE
         if (needTempHide) {
             canvasView.visibility = View.INVISIBLE
@@ -380,7 +475,6 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
         lastRecognizedSubtitle = recognizedText
         lastSubtitlePairKey = currentPairKey
 
-        // Quy đổi tọa độ chữ gốc từ hệ tọa độ ROI sang hệ tọa độ màn hình vật lý
         val screenBoundingBox = Rect(
             cropScreenRect.left + ocrResult.localBoundingBox.left,
             cropScreenRect.top + ocrResult.localBoundingBox.top,
@@ -419,12 +513,8 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
             }
     }
 
-    /**
-     * Luồng Chế độ Truyện tranh (Comic Mode) tốc độ cao:
-     * - Ẩn nút nổi siêu nhanh 45ms để chụp sạch trang truyện.
-     * - Downscale ảnh OCR 960px + dịch song song tất cả bóng thoại cùng lúc.
-     * - Vẽ chữ dịch đè khít lên từng khung chữ gốc với cỡ chữ bằng đúng phông chữ gốc.
-     */
+    // ================= Comic Mode =================
+
     private fun triggerComicPageTranslation() {
         if (comicTranslateJob?.isActive == true) return
 
@@ -537,12 +627,28 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
         ServiceStateHolder.setTranslating(next)
         if (!next) {
             overlayCanvasView?.updateSubtitleOverlay(null)
+            overlayCanvasView?.updateAudioSubtitle(null)
         }
     }
 
     override fun onToggleRoiLock() {
         val nextLock = !ServiceStateHolder.state.value.isRoiLocked
         ServiceStateHolder.setRoiLocked(nextLock)
+    }
+
+    override fun onToggleAudioSource() {
+        val current = ServiceStateHolder.state.value.audioCaptureSource
+        val next = if (current == AudioCaptureSource.INTERNAL_PLAYBACK) {
+            AudioCaptureSource.MICROPHONE
+        } else {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                AudioCaptureSource.INTERNAL_PLAYBACK
+            } else {
+                showTemporaryBanner("Thu tiếng trong máy cần Android 13+. Đang dùng Micro.")
+                AudioCaptureSource.MICROPHONE
+            }
+        }
+        ServiceStateHolder.setAudioCaptureSource(next)
     }
 
     override fun onTranslateComicPage() {
@@ -558,11 +664,18 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
         if (ServiceStateHolder.state.value.mode == mode) return
         stopVideoPollingLoop()
         comicTranslateJob?.cancel()
+        audioTranslateJob?.cancel()
+        if (isAudioEngineRunning) {
+            isAudioEngineRunning = false
+            audioSpeechManager?.stop()
+        }
         ServiceStateHolder.setComicBusy(false)
         ServiceStateHolder.setComicOverlayVisible(false)
         overlayCanvasView?.clearAllOverlays()
 
-        ServiceStateHolder.setTranslating(mode == TranslationMode.SUBTITLE)
+        ServiceStateHolder.setTranslating(
+            mode == TranslationMode.SUBTITLE || mode == TranslationMode.AUDIO
+        )
 
         lifecycleScope.launch {
             preferences.setTranslationMode(mode)
@@ -601,10 +714,24 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
 
     private fun promoteToForeground() {
         val notification = buildForegroundNotification()
-        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-        } else {
-            0
+        val hasRecordAudio = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+
+        val fgsType = when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
+                if (hasRecordAudio) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                }
+            }
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            }
+            else -> 0
         }
 
         ServiceCompat.startForeground(
@@ -645,11 +772,13 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
 
         val modeDesc = when (runtimeState.mode) {
             TranslationMode.SUBTITLE -> getString(R.string.notification_text_subtitle_mode)
+            TranslationMode.AUDIO -> getString(R.string.notification_text_audio_mode)
             TranslationMode.COMIC -> getString(R.string.notification_text_comic_mode)
         }
         val langPair = "${runtimeState.sourceLanguage.shortCode} → ${runtimeState.targetLanguage.shortCode}"
         val activeBadge = when {
             runtimeState.mode == TranslationMode.SUBTITLE && runtimeState.isTranslating -> "Đang dịch phụ đề"
+            runtimeState.mode == TranslationMode.AUDIO && runtimeState.isTranslating -> "Đang nghe phim"
             runtimeState.mode == TranslationMode.COMIC && runtimeState.isComicBusy -> "Đang dịch truyện"
             else -> "Sẵn sàng"
         }
@@ -672,10 +801,10 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
     }
 
     private fun toggleMode(current: TranslationMode): TranslationMode {
-        return if (current == TranslationMode.SUBTITLE) {
-            TranslationMode.COMIC
-        } else {
-            TranslationMode.SUBTITLE
+        return when (current) {
+            TranslationMode.SUBTITLE -> TranslationMode.AUDIO
+            TranslationMode.AUDIO -> TranslationMode.COMIC
+            TranslationMode.COMIC -> TranslationMode.SUBTITLE
         }
     }
 
@@ -692,10 +821,16 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
         stopVideoPollingLoop()
         comicTranslateJob?.cancel()
         comicTranslateJob = null
+        audioTranslateJob?.cancel()
+        audioTranslateJob = null
         transientBannerJob?.cancel()
         transientBannerJob = null
         warmUpJob?.cancel()
         warmUpJob = null
+
+        isAudioEngineRunning = false
+        audioSpeechManager?.release()
+        audioSpeechManager = null
 
         floatingControlView?.let { view ->
             if (view.isAttachedToWindow) {
@@ -740,8 +875,8 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
     companion object {
         private const val TAG = "ScreenTranslateService"
 
-        // Tối ưu chu kỳ quét phụ đề Video Mode xuống 450ms (~2.2 lần/giây) cho tốc độ phản hồi tức thì
         private const val VIDEO_SCAN_INTERVAL_MS = 450L
+        private const val AUDIO_PARTIAL_DEBOUNCE_MS = 150L
         private const val SUBTITLE_SIMILARITY_THRESHOLD = 0.85
 
         const val ACTION_START = "com.screentranslator.app.action.START"

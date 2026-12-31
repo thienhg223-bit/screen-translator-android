@@ -29,6 +29,7 @@ class OverlayCanvasView(context: Context) : View(context) {
 
     private var currentMode: TranslationMode = TranslationMode.SUBTITLE
     private var subtitleOverlay: TranslatedTextOverlay? = null
+    private var liveAudioSubtitle: String? = null
     private var transientStatusText: String? = null
     private var comicOverlays: List<TranslatedTextOverlay> = emptyList()
 
@@ -37,6 +38,11 @@ class OverlayCanvasView(context: Context) : View(context) {
 
     private val subtitleBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(232, 10, 14, 23) // Nền tối mờ che sạch phụ đề gốc bên dưới
+        style = Paint.Style.FILL
+    }
+
+    private val audioSubtitleBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(196, 8, 12, 20) // Nền phụ đề phim điện ảnh dịu mắt
         style = Paint.Style.FILL
     }
 
@@ -68,11 +74,9 @@ class OverlayCanvasView(context: Context) : View(context) {
     fun setMode(mode: TranslationMode) {
         if (currentMode != mode) {
             currentMode = mode
-            if (mode == TranslationMode.SUBTITLE) {
-                comicOverlays = emptyList()
-            } else {
-                subtitleOverlay = null
-            }
+            if (mode != TranslationMode.COMIC) comicOverlays = emptyList()
+            if (mode != TranslationMode.SUBTITLE) subtitleOverlay = null
+            if (mode != TranslationMode.AUDIO) liveAudioSubtitle = null
             postInvalidateOnAnimation()
         }
     }
@@ -87,6 +91,17 @@ class OverlayCanvasView(context: Context) : View(context) {
         }
     }
 
+    /**
+     * Cập nhật câu phụ đề dịch trực tiếp từ giọng nói trong phim (Chế độ Nghe phim).
+     */
+    fun updateAudioSubtitle(translatedText: String?) {
+        val cleaned = translatedText?.trim()?.takeIf { it.isNotEmpty() }
+        if (liveAudioSubtitle != cleaned) {
+            liveAudioSubtitle = cleaned
+            postInvalidateOnAnimation()
+        }
+    }
+
     fun hasActiveSubtitle(): Boolean = subtitleOverlay != null
 
     fun showComicOverlays(overlays: List<TranslatedTextOverlay>) {
@@ -96,6 +111,7 @@ class OverlayCanvasView(context: Context) : View(context) {
 
     fun clearAllOverlays() {
         subtitleOverlay = null
+        liveAudioSubtitle = null
         comicOverlays = emptyList()
         postInvalidateOnAnimation()
     }
@@ -119,10 +135,54 @@ class OverlayCanvasView(context: Context) : View(context) {
 
         when (currentMode) {
             TranslationMode.SUBTITLE -> drawSubtitleInPlaceOverSource(canvas, offsetX, offsetY)
+            TranslationMode.AUDIO -> drawLiveAudioMovieSubtitle(canvas)
             TranslationMode.COMIC -> drawComicInPlaceOverSource(canvas, offsetX, offsetY)
         }
 
         drawTransientStatusIfNeeded(canvas)
+    }
+
+    /**
+     * Audio Mode (Nghe phim): Vẽ thanh phụ đề điện ảnh cố định ở cạnh dưới màn hình,
+     * tự thích ứng màn hình ngang/dọc, hiển thị tối đa 3 dòng gần nhất để không che mặt diễn viên.
+     */
+    private fun drawLiveAudioMovieSubtitle(canvas: Canvas) {
+        val raw = liveAudioSubtitle ?: return
+        // Nếu câu thoại quá dài, giữ ~140 ký tự cuối cùng (phần diễn viên đang nói hiện tại)
+        val text = if (raw.length > 140) "…" + raw.takeLast(138).trimStart() else raw
+
+        val isLandscape = width > height
+        val sideMargin = if (isLandscape) (width * 0.12f).toInt() else dp(16f).toInt()
+        val bottomMargin = if (isLandscape) dp(24f) else dp(64f)
+        val padH = dp(14f).toInt()
+        val padV = dp(8f).toInt()
+
+        val maxBarW = (width - sideMargin * 2).coerceAtLeast(dp(160f).toInt())
+        val maxTextW = (maxBarW - padH * 2).coerceAtLeast(dp(120f).toInt())
+
+        subtitleTextPaint.textSize = if (isLandscape) sp(17f) else sp(15.5f)
+        val layout = buildStaticLayout(
+            text = text,
+            paint = subtitleTextPaint,
+            width = maxTextW,
+            alignment = Layout.Alignment.ALIGN_CENTER,
+            lineSpacingMultiplier = 1.08f
+        )
+
+        val lineW = maxLineWidthOf(layout)
+        val barW = (lineW + padH * 2).coerceAtMost(maxBarW.toFloat())
+        val barH = (layout.height + padV * 2).toFloat()
+
+        val left = (width - barW) * 0.5f
+        val top = (height - bottomMargin - barH).coerceAtLeast(dp(20f))
+
+        reusableRectF.set(left, top, left + barW, top + barH)
+        canvas.drawRoundRect(reusableRectF, dp(10f), dp(10f), audioSubtitleBgPaint)
+
+        canvas.save()
+        canvas.translate(left + (barW - layout.width) * 0.5f, top + padV)
+        layout.draw(canvas)
+        canvas.restore()
     }
 
     /**

@@ -1,5 +1,7 @@
 package com.screentranslator.app.service
 
+import android.os.Build
+import com.screentranslator.app.model.AudioCaptureSource
 import com.screentranslator.app.model.LanguageCatalog
 import com.screentranslator.app.model.LanguageOption
 import com.screentranslator.app.model.LanguagePair
@@ -26,6 +28,11 @@ data class ServiceRuntimeState(
     val isRoiLocked: Boolean = false,
     val isDownloadingModel: Boolean = false,
     val mode: TranslationMode = TranslationMode.SUBTITLE,
+    val audioCaptureSource: AudioCaptureSource = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        AudioCaptureSource.INTERNAL_PLAYBACK
+    } else {
+        AudioCaptureSource.MICROPHONE
+    },
     val sourceLanguage: LanguageOption = LanguageCatalog.defaultSource,
     val targetLanguage: LanguageOption = LanguageCatalog.defaultTarget,
     val recentPairs: List<LanguagePair> = LanguageCatalog.defaultRecentPairs,
@@ -71,6 +78,10 @@ object ServiceStateHolder {
 
     fun setRoiLocked(locked: Boolean) {
         _state.update { it.copy(isRoiLocked = locked) }
+    }
+
+    fun setAudioCaptureSource(source: AudioCaptureSource) {
+        _state.update { it.copy(audioCaptureSource = source) }
     }
 
     fun setDownloadingModel(downloading: Boolean, message: String? = null) {
