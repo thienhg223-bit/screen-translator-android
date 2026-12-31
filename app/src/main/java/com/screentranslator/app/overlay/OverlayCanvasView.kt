@@ -5,7 +5,6 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
-import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.os.Build
@@ -21,53 +20,38 @@ import com.screentranslator.app.model.TranslationMode
 import kotlin.math.max
 
 /**
- * Lớp phủ vẽ kết quả dịch (cho cả Video Mode và Comic Mode) trên toàn màn hình.
- *
- * BẮT BUỘC sử dụng cờ WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE và FLAG_NOT_FOCUSABLE
- * để mọi thao tác chạm, cuộn trang web đọc truyện, hoặc bấm Play/Pause video đi xuyên 100% qua lớp này.
+ * Lớp phủ vẽ kết quả dịch trực tiếp ĐÈ LÊN CHỮ GỐC cho cả Video Mode và Comic Mode:
+ * - Cỡ chữ dịch bám sát độ lớn phông chữ gốc (sourceTextSizePx), không phóng to lố hay bay nhảy lung tung.
+ * - Bắt buộc bật cờ FLAG_NOT_TOUCHABLE và FLAG_NOT_FOCUSABLE để người dùng chạm, cuộn trang web
+ *   hoặc bấm Play/Pause video xuyên 100% qua lớp chữ dịch.
  */
 class OverlayCanvasView(context: Context) : View(context) {
 
     private var currentMode: TranslationMode = TranslationMode.SUBTITLE
-    private var subtitleText: String? = null
+    private var subtitleOverlay: TranslatedTextOverlay? = null
     private var transientStatusText: String? = null
     private var comicOverlays: List<TranslatedTextOverlay> = emptyList()
 
-    // Vùng ROI hiện tại (theo tọa độ màn hình vật lý) để thanh phụ đề tự tránh đè lên vùng đang quét OCR
-    private var roiScreenRect: Rect? = null
-
     private val windowLocationOnScreen = IntArray(2)
+    private val reusableRectF = RectF()
 
     private val subtitleBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(215, 15, 23, 42) // Nền đen/xám xanh đậm mờ cố định
+        color = Color.argb(232, 10, 14, 23) // Nền tối mờ che sạch phụ đề gốc bên dưới
         style = Paint.Style.FILL
-    }
-
-    private val subtitleBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(110, 56, 189, 248)
-        style = Paint.Style.STROKE
-        strokeWidth = dp(1f)
     }
 
     private val subtitleTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        textSize = sp(16f)
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-        setShadowLayer(dp(2f), 0f, dp(1f), Color.BLACK)
+        setShadowLayer(dp(1.5f), 0f, dp(0.8f), Color.BLACK)
     }
 
     private val comicBoxFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
     }
 
-    private val comicBoxBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(45, 15, 23, 42)
-        style = Paint.Style.STROKE
-        strokeWidth = dp(0.8f)
-    }
-
     private val comicTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
     }
 
     private val statusBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -77,11 +61,9 @@ class OverlayCanvasView(context: Context) : View(context) {
 
     private val statusTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.rgb(56, 189, 248)
-        textSize = sp(12.5f)
+        textSize = sp(12f)
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
     }
-
-    private val reusableRectF = RectF()
 
     fun setMode(mode: TranslationMode) {
         if (currentMode != mode) {
@@ -89,26 +71,23 @@ class OverlayCanvasView(context: Context) : View(context) {
             if (mode == TranslationMode.SUBTITLE) {
                 comicOverlays = emptyList()
             } else {
-                subtitleText = null
+                subtitleOverlay = null
             }
             postInvalidateOnAnimation()
         }
     }
 
-    fun updateSubtitle(translatedText: String?) {
-        val cleaned = translatedText?.trim()?.takeIf { it.isNotEmpty() }
-        if (subtitleText != cleaned) {
-            subtitleText = cleaned
+    /**
+     * Cập nhật phụ đề Video Mode kèm đúng khung tọa độ & cỡ phông chữ gốc để vẽ đè trực tiếp lên chữ gốc.
+     */
+    fun updateSubtitleOverlay(overlay: TranslatedTextOverlay?) {
+        if (subtitleOverlay != overlay) {
+            subtitleOverlay = overlay
             postInvalidateOnAnimation()
         }
     }
 
-    fun updateRoiAvoidanceRect(screenRect: Rect?) {
-        roiScreenRect = screenRect?.let { Rect(it) }
-        if (currentMode == TranslationMode.SUBTITLE && !subtitleText.isNullOrEmpty()) {
-            postInvalidateOnAnimation()
-        }
-    }
+    fun hasActiveSubtitle(): Boolean = subtitleOverlay != null
 
     fun showComicOverlays(overlays: List<TranslatedTextOverlay>) {
         comicOverlays = overlays
@@ -116,7 +95,7 @@ class OverlayCanvasView(context: Context) : View(context) {
     }
 
     fun clearAllOverlays() {
-        subtitleText = null
+        subtitleOverlay = null
         comicOverlays = emptyList()
         postInvalidateOnAnimation()
     }
@@ -133,107 +112,106 @@ class OverlayCanvasView(context: Context) : View(context) {
         super.onDraw(canvas)
         if (width <= 0 || height <= 0) return
 
-        // Xác định độ lệch thực tế của cửa sổ lớp phủ so với gốc (0, 0) vật lý của màn hình (Status/Nav Bar)
+        // Xác định độ lệch thực tế của cửa sổ lớp phủ so với gốc (0, 0) màn hình vật lý
         getLocationOnScreen(windowLocationOnScreen)
         val offsetX = windowLocationOnScreen[0]
         val offsetY = windowLocationOnScreen[1]
 
         when (currentMode) {
-            TranslationMode.SUBTITLE -> drawFixedSubtitleBar(canvas, offsetX, offsetY)
-            TranslationMode.COMIC -> drawComicSpeechBubbles(canvas, offsetX, offsetY)
+            TranslationMode.SUBTITLE -> drawSubtitleInPlaceOverSource(canvas, offsetX, offsetY)
+            TranslationMode.COMIC -> drawComicInPlaceOverSource(canvas, offsetX, offsetY)
         }
 
         drawTransientStatusIfNeeded(canvas)
     }
 
     /**
-     * Vẽ thanh phụ đề nền đen mờ cố định ở phía dưới màn hình.
-     * Tự động dời lên phía trên khung ROI nếu người dùng kéo khung ROI trùng vào vị trí mặc định ở đáy,
-     * ngăn chặn tuyệt đối hiện tượng vòng lặp chụp dính lại chính chữ tiếng Việt vừa dịch.
+     * Video Mode: Vẽ chữ phụ đề sau dịch ĐÈ TRỰC TIẾP LÊN ĐÚNG TỌA ĐỘ CHỮ GỐC
+     * với độ lớn phông chữ bằng đúng phông chữ gốc (không nhảy lên/xuống lung tung).
      */
-    private fun drawFixedSubtitleBar(canvas: Canvas, windowOffsetX: Int, windowOffsetY: Int) {
-        val text = subtitleText ?: return
-        val horizontalMargin = dp(18f).toInt()
-        val padH = dp(16f).toInt()
-        val padV = dp(10f).toInt()
+    private fun drawSubtitleInPlaceOverSource(
+        canvas: Canvas,
+        windowOffsetX: Int,
+        windowOffsetY: Int
+    ) {
+        val item = subtitleOverlay ?: return
+        val text = item.translatedText.trim()
+        if (text.isEmpty()) return
 
-        val maxBarWidth = (width - horizontalMargin * 2).coerceAtLeast(dp(140f).toInt())
-        val maxTextWidth = (maxBarWidth - padH * 2).coerceAtLeast(dp(100f).toInt())
+        val origLeft = (item.boundingBox.left - windowOffsetX).toFloat()
+        val origTop = (item.boundingBox.top - windowOffsetY).toFloat()
+        val origRight = (item.boundingBox.right - windowOffsetX).toFloat()
+        val origBottom = (item.boundingBox.bottom - windowOffsetY).toFloat()
+        val origWidth = (origRight - origLeft).coerceAtLeast(dp(40f))
+        val origHeight = (origBottom - origTop).coerceAtLeast(dp(18f))
 
-        subtitleTextPaint.textSize = sp(16f)
-        val staticLayout = buildStaticLayout(
+        // Cỡ chữ mục tiêu = đúng cỡ chữ gốc đo từ OCR (giới hạn an toàn trong 11sp..28sp)
+        val targetSizePx = item.sourceTextSizePx
+            .takeIf { it > 0f }
+            ?.coerceIn(sp(11f), sp(28f))
+            ?: sp(15f)
+
+        val padH = dp(8f)
+        val padV = dp(4f)
+        val screenMargin = dp(12f)
+        val maxAllowedBoxWidth = (width - screenMargin * 2).coerceAtLeast(dp(120f))
+
+        // Ưu tiên chiều rộng đủ chứa bản dịch tiếng Việt ở đúng cỡ chữ gốc (tối thiểu bằng đúng chiều rộng chữ gốc để che kín)
+        subtitleTextPaint.textSize = targetSizePx
+        val singleLineMeasuredW = subtitleTextPaint.measureText(text)
+        val desiredTextW = max(origWidth, singleLineMeasuredW).coerceAtMost(maxAllowedBoxWidth - padH * 2)
+
+        val layout = fitTextAtSourceSize(
             text = text,
             paint = subtitleTextPaint,
-            width = maxTextWidth,
-            alignment = Layout.Alignment.ALIGN_CENTER,
-            lineSpacingMultiplier = 1.08f
+            availWidth = desiredTextW.toInt().coerceAtLeast(24),
+            maxHeight = (origHeight * 1.95f + dp(12f)).toInt().coerceAtLeast(dp(28f).toInt()),
+            targetSizePx = targetSizePx,
+            minSizePx = sp(10.5f),
+            lineSpacingMultiplier = 1.04f
         )
 
-        var actualLineMaxWidth = 0f
-        for (i in 0 until staticLayout.lineCount) {
-            actualLineMaxWidth = max(actualLineMaxWidth, staticLayout.getLineWidth(i))
+        var maxLineWidth = 0f
+        for (i in 0 until layout.lineCount) {
+            maxLineWidth = max(maxLineWidth, layout.getLineWidth(i))
         }
 
-        val barWidth = (actualLineMaxWidth.toInt() + padH * 2)
-            .coerceIn(dp(160f).toInt().coerceAtMost(maxBarWidth), maxBarWidth)
-        val barHeight = staticLayout.height + padV * 2
+        // Hộp che nền tối ôm khít chữ gốc (ít nhất che kín toàn bộ chữ gốc bên dưới)
+        val boxW = max(origWidth + padH * 2, maxLineWidth + padH * 2).coerceAtMost(maxAllowedBoxWidth)
+        val boxH = max(origHeight + padV * 2, layout.height + padV * 2)
 
-        val barLeft = (width - barWidth) / 2f
-        val defaultBottomMargin = dp(56f)
-        var barTop = height - defaultBottomMargin - barHeight
-        var barBottom = barTop + barHeight
+        val centerX = (origLeft + origRight) * 0.5f
+        val centerY = (origTop + origBottom) * 0.5f
 
-        // Kiểm tra tránh vùng ROI đang quét OCR
-        roiScreenRect?.let { roiScreen ->
-            val roiLocalLeft = (roiScreen.left - windowOffsetX).toFloat()
-            val roiLocalTop = (roiScreen.top - windowOffsetY).toFloat()
-            val roiLocalRight = (roiScreen.right - windowOffsetX).toFloat()
-            val roiLocalBottom = (roiScreen.bottom - windowOffsetY).toFloat()
+        val boxLeft = (centerX - boxW * 0.5f).coerceIn(screenMargin, max(screenMargin, width - screenMargin - boxW))
+        val boxTop = (centerY - boxH * 0.5f).coerceIn(dp(8f), max(dp(8f), height - dp(8f) - boxH))
 
-            val intersectsHorizontally = barLeft < roiLocalRight && (barLeft + barWidth) > roiLocalLeft
-            val intersectsVertically = barTop < (roiLocalBottom + dp(8f)) && barBottom > (roiLocalTop - dp(8f))
-
-            if (intersectsHorizontally && intersectsVertically) {
-                val aboveTop = roiLocalTop - dp(14f) - barHeight
-                if (aboveTop >= dp(32f)) {
-                    barTop = aboveTop
-                    barBottom = barTop + barHeight
-                } else {
-                    val belowTop = roiLocalBottom + dp(14f)
-                    if (belowTop + barHeight <= height - dp(16f)) {
-                        barTop = belowTop
-                        barBottom = barTop + barHeight
-                    }
-                }
-            }
-        }
-
-        reusableRectF.set(barLeft, barTop, barLeft + barWidth, barBottom)
-        val corner = dp(14f)
-        canvas.drawRoundRect(reusableRectF, corner, corner, subtitleBgPaint)
-        canvas.drawRoundRect(reusableRectF, corner, corner, subtitleBorderPaint)
+        reusableRectF.set(boxLeft, boxTop, boxLeft + boxW, boxTop + boxH)
+        canvas.drawRoundRect(reusableRectF, dp(6f), dp(6f), subtitleBgPaint)
 
         canvas.save()
-        val textStartX = barLeft + (barWidth - maxTextWidth) / 2f
-        val textStartY = barTop + padV
-        canvas.translate(textStartX, textStartY)
-        staticLayout.draw(canvas)
+        val textX = boxLeft + (boxW - layout.width) * 0.5f
+        val textY = boxTop + (boxH - layout.height) * 0.5f
+        canvas.translate(textX, textY)
+        layout.draw(canvas)
         canvas.restore()
     }
 
     /**
-     * Vẽ các hộp thoại truyện tranh đè chính xác lên tọa độ Rect của chữ gốc:
-     * 1. Quy đổi tọa độ màn hình vật lý sang tọa độ Canvas (trừ độ lệch Status/Nav Bar).
-     * 2. Tô nền bằng màu trung bình lấy từ viền của Rect.
-     * 3. Tự động căn chỉnh kích thước chữ (auto-size text bằng tìm kiếm nhị phân) nằm gọn bên trong Rect.
+     * Comic Mode: Vẽ đè khít lên từng Rect chữ gốc với nền cùng màu viền bóng thoại
+     * và cỡ chữ bằng đúng độ lớn phông chữ gốc (chỉ thu nhỏ vừa đủ nếu câu tiếng Việt dài hơn khung,
+     * KHÔNG phóng to lố hơn chữ gốc).
      */
-    private fun drawComicSpeechBubbles(canvas: Canvas, windowOffsetX: Int, windowOffsetY: Int) {
+    private fun drawComicInPlaceOverSource(
+        canvas: Canvas,
+        windowOffsetX: Int,
+        windowOffsetY: Int
+    ) {
         if (comicOverlays.isEmpty()) return
 
         val cornerRadius = dp(4f)
-        val innerPad = dp(2.5f)
-        val minTextPx = sp(7.5f)
-        val maxTextPx = sp(20f)
+        val innerPad = dp(2f)
+        val minTextPx = sp(8f)
 
         for (item in comicOverlays) {
             val localLeft = (item.boundingBox.left - windowOffsetX).toFloat()
@@ -244,28 +222,34 @@ class OverlayCanvasView(context: Context) : View(context) {
             reusableRectF.set(localLeft, localTop, localRight, localBottom)
             if (reusableRectF.width() < dp(12f) || reusableRectF.height() < dp(10f)) continue
 
-            // 1. Che chữ gốc bằng màu nền trung bình của khung thoại
+            // 1. Che sạch chữ gốc bằng đúng màu nền của bóng thoại
             comicBoxFillPaint.color = item.backgroundColor
             canvas.drawRoundRect(reusableRectF, cornerRadius, cornerRadius, comicBoxFillPaint)
-            canvas.drawRoundRect(reusableRectF, cornerRadius, cornerRadius, comicBoxBorderPaint)
 
-            // 2. Auto-size chữ tiếng Việt nằm trọn trong Rect
-            val availWidth = (reusableRectF.width() - innerPad * 2).toInt().coerceAtLeast(12)
-            val availHeight = (reusableRectF.height() - innerPad * 2).toInt().coerceAtLeast(10)
+            // 2. Vẽ chữ tiếng Việt với cỡ chữ bám sát cỡ chữ gốc (sourceTextSizePx)
+            val availWidth = (reusableRectF.width() - innerPad * 2).toInt().coerceAtLeast(14)
+            val availHeight = (reusableRectF.height() - innerPad * 2).toInt().coerceAtLeast(12)
+
+            val targetSizePx = item.sourceTextSizePx
+                .takeIf { it > 0f }
+                ?.coerceIn(minTextPx, sp(24f))
+                ?: sp(13f)
 
             comicTextPaint.color = item.textColor
-            val fittedLayout = buildAutoSizedComicLayout(
+            val fittedLayout = fitTextAtSourceSize(
                 text = item.translatedText,
+                paint = comicTextPaint,
                 availWidth = availWidth,
-                availHeight = availHeight,
-                minTextSizePx = minTextPx,
-                maxTextSizePx = maxTextPx
+                maxHeight = availHeight,
+                targetSizePx = targetSizePx,
+                minSizePx = minTextPx,
+                lineSpacingMultiplier = 0.96f
             )
 
             canvas.save()
             canvas.clipRect(reusableRectF)
             val textX = reusableRectF.left + innerPad
-            val extraY = ((availHeight - fittedLayout.height) / 2f).coerceAtLeast(0f)
+            val extraY = ((availHeight - fittedLayout.height) * 0.5f).coerceAtLeast(0f)
             val textY = reusableRectF.top + innerPad + extraY
             canvas.translate(textX, textY)
             fittedLayout.draw(canvas)
@@ -273,36 +257,48 @@ class OverlayCanvasView(context: Context) : View(context) {
         }
     }
 
-    private fun buildAutoSizedComicLayout(
+    /**
+     * Ưu tiên giữ nguyên độ lớn phông chữ gốc (targetSizePx).
+     * Chỉ thu nhỏ dần khi văn bản dịch quá dài vượt quá khung chứa, tuyệt đối không phóng to vượt quá chữ gốc.
+     */
+    private fun fitTextAtSourceSize(
         text: String,
+        paint: TextPaint,
         availWidth: Int,
-        availHeight: Int,
-        minTextSizePx: Float,
-        maxTextSizePx: Float
+        maxHeight: Int,
+        targetSizePx: Float,
+        minSizePx: Float,
+        lineSpacingMultiplier: Float
     ): StaticLayout {
-        var low = minTextSizePx
-        var high = maxTextSizePx
-        var bestSize = minTextSizePx
+        // Thử ngay cỡ chữ gốc trước (nhanh nhất & giữ đúng 100% cỡ chữ gốc khi vừa khung)
+        paint.textSize = targetSizePx
+        val initialLayout = buildStaticLayout(
+            text = text,
+            paint = paint,
+            width = availWidth,
+            alignment = Layout.Alignment.ALIGN_CENTER,
+            lineSpacingMultiplier = lineSpacingMultiplier
+        )
+        if (initialLayout.height <= maxHeight && maxLineWidthOf(initialLayout) <= availWidth + 1f) {
+            return initialLayout
+        }
+
+        // Nếu bản dịch dài hơn hộp chữ gốc -> tìm kiếm nhị phân từ minSizePx đến targetSizePx để vừa khít
+        var low = minSizePx
+        var high = targetSizePx
         var bestLayout: StaticLayout? = null
 
-        repeat(7) {
+        repeat(6) {
             val mid = (low + high) * 0.5f
-            comicTextPaint.textSize = mid
+            paint.textSize = mid
             val candidate = buildStaticLayout(
                 text = text,
-                paint = comicTextPaint,
+                paint = paint,
                 width = availWidth,
                 alignment = Layout.Alignment.ALIGN_CENTER,
-                lineSpacingMultiplier = 0.96f
+                lineSpacingMultiplier = lineSpacingMultiplier
             )
-
-            var maxLineW = 0f
-            for (i in 0 until candidate.lineCount) {
-                maxLineW = max(maxLineW, candidate.getLineWidth(i))
-            }
-
-            if (candidate.height <= availHeight && maxLineW <= availWidth + 1f) {
-                bestSize = mid
+            if (candidate.height <= maxHeight && maxLineWidthOf(candidate) <= availWidth + 1f) {
                 bestLayout = candidate
                 low = mid
             } else {
@@ -310,19 +306,24 @@ class OverlayCanvasView(context: Context) : View(context) {
             }
         }
 
-        if (bestLayout != null) {
-            comicTextPaint.textSize = bestSize
-            return bestLayout!!
-        }
+        if (bestLayout != null) return bestLayout!!
 
-        comicTextPaint.textSize = minTextSizePx
+        paint.textSize = minSizePx
         return buildStaticLayout(
             text = text,
-            paint = comicTextPaint,
+            paint = paint,
             width = availWidth,
             alignment = Layout.Alignment.ALIGN_CENTER,
-            lineSpacingMultiplier = 0.94f
+            lineSpacingMultiplier = 0.92f
         )
+    }
+
+    private fun maxLineWidthOf(layout: StaticLayout): Float {
+        var maxW = 0f
+        for (i in 0 until layout.lineCount) {
+            maxW = max(maxW, layout.getLineWidth(i))
+        }
+        return maxW
     }
 
     private fun drawTransientStatusIfNeeded(canvas: Canvas) {
@@ -339,11 +340,7 @@ class OverlayCanvasView(context: Context) : View(context) {
             lineSpacingMultiplier = 1.0f
         )
 
-        var lineW = 0f
-        for (i in 0 until layout.lineCount) {
-            lineW = max(lineW, layout.getLineWidth(i))
-        }
-
+        val lineW = maxLineWidthOf(layout)
         val pillW = (lineW.toInt() + padH * 2).coerceAtMost(maxW)
         val pillH = layout.height + padV * 2
         val left = (width - pillW) / 2f

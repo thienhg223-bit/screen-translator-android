@@ -204,14 +204,16 @@ object LanguageCatalog {
 }
 
 /**
- * Khối văn bản đã gom nhóm kèm tọa độ màn hình và màu nền trung bình để vẽ lên OverlayCanvasView.
+ * Khối văn bản đã gom nhóm kèm tọa độ màn hình, màu nền trung bình và cỡ chữ gốc đo được từ OCR
+ * để vẽ chữ dịch đè khít đúng vị trí & đúng kích thước phông chữ gốc trên OverlayCanvasView.
  */
 data class TranslatedTextOverlay(
     val originalText: String,
     val translatedText: String,
     val boundingBox: Rect,
     val backgroundColor: Int = Color.WHITE,
-    val textColor: Int = Color.BLACK
+    val textColor: Int = Color.BLACK,
+    val sourceTextSizePx: Float = 0f
 )
 
 /**

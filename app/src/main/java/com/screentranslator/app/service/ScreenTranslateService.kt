@@ -7,6 +7,8 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Color
+import android.graphics.Rect
 import android.os.Build
 import android.provider.Settings
 import android.util.Log
@@ -41,11 +43,11 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
- * Foreground Service điều phối toàn bộ luồng dịch màn hình thời gian thực:
- * - Quản lý vòng đời MediaProjection chuẩn Android 10–14+ (startForeground -> getMediaProjection -> registerCallback -> createVirtualDisplay).
- * - Quản lý 3 lớp phủ trên WindowManager: OverlayCanvasView (xuyên cảm ứng), RoiSelectionView và FloatingControlView.
- * - Vận hành luồng Video Mode (quét định kỳ ~1.3 lần/giây trong vùng ROI, bỏ qua câu trùng > 85%).
- * - Vận hành luồng Comic Mode (quét toàn màn hình theo yêu cầu, gom nhóm bóng thoại, lấy màu viền & vẽ auto-size text).
+ * Foreground Service điều phối toàn bộ luồng dịch màn hình tốc độ cao:
+ * - Tự động pre-warm OCR & Translator ngay khi bật Service hoặc đổi ngôn ngữ.
+ * - Video Mode: quét nhanh ~450ms/nhịp trong ROI, khử trùng > 85%, vẽ chữ dịch đè trực tiếp lên đúng
+ *   tọa độ & kích thước chữ gốc.
+ * - Comic Mode: downscale OCR + dịch song song toàn bộ bóng thoại cùng lúc, vẽ đè khít đúng cỡ chữ gốc.
  */
 class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks {
 
@@ -63,6 +65,7 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
     private var videoPollingJob: Job? = null
     private var comicTranslateJob: Job? = null
     private var transientBannerJob: Job? = null
+    private var warmUpJob: Job? = null
 
     private var lastRecognizedSubtitle: String = ""
     private var lastSubtitlePairKey: String = ""
@@ -73,15 +76,19 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
         preferences = TranslationPreferences(applicationContext)
         windowManager = getSystemService(WindowManager::class.java)
 
-        // 1. Lắng nghe thay đổi cấu hình từ DataStore (ngôn ngữ, chế độ, 5 cặp gần nhất)
         lifecycleScope.launch {
             preferences.configFlow.collectLatest { config ->
                 val prevPair = "${ServiceStateHolder.state.value.sourceLanguage.code}->${ServiceStateHolder.state.value.targetLanguage.code}"
                 val nextPair = "${config.sourceLanguage.code}->${config.targetLanguage.code}"
                 if (prevPair != nextPair) {
-                    // Cho phép dịch lại ngay câu phụ đề hiện tại bằng cặp ngôn ngữ mới
                     lastRecognizedSubtitle = ""
                     lastSubtitlePairKey = ""
+                    if (ServiceStateHolder.state.value.isServiceRunning) {
+                        scheduleEngineWarmUp(
+                            sourceLangCode = config.sourceLanguage.code,
+                            targetLangCode = config.targetLanguage.code
+                        )
+                    }
                 }
 
                 ServiceStateHolder.updateConfig(
@@ -93,14 +100,12 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
             }
         }
 
-        // 2. Đồng bộ trạng thái sang Overlay Views, vòng lặp Video Mode và Notification
         lifecycleScope.launch {
             ServiceStateHolder.state.collectLatest { state ->
                 syncUiWithRuntimeState(state)
             }
         }
 
-        // 3. Nếu người dùng xóa gói ngôn ngữ trong MainActivity, cập nhật lại bộ kiểm tra model
         lifecycleScope.launch {
             ServiceStateHolder.modelDownloadedEvents.collectLatest { langCode ->
                 translatorRepository?.invalidateVerifiedModel(langCode)
@@ -161,8 +166,6 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
             return
         }
 
-        // BẮT BUỘC TRÊN ANDROID 14+:
-        // Gọi startForeground(FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION) TRƯỚC KHI gọi getMediaProjection().
         try {
             promoteToForeground()
         } catch (se: SecurityException) {
@@ -171,13 +174,11 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
             return
         }
 
-        // Nếu đang có phiên cũ thì giải phóng gọn trước khi gắn phiên mới
         releaseSessionResources()
 
         val capture = ScreenCaptureManager(
             context = applicationContext,
             onProjectionStopped = {
-                // Người dùng tắt chia sẻ màn hình từ thanh trạng thái hệ thống
                 lifecycleScope.launch { stopServiceCleanly() }
             }
         )
@@ -194,18 +195,34 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
 
         attachOverlaysToWindowManager()
 
-        val initialMode = ServiceStateHolder.state.value.mode
+        val currentState = ServiceStateHolder.state.value
         ServiceStateHolder.setServiceRunning(true)
-        // Ở Chế độ Video, bật sẵn trạng thái quét phụ đề để người dùng thấy kết quả ngay khi đặt khung ROI
-        ServiceStateHolder.setTranslating(initialMode == TranslationMode.SUBTITLE)
+        ServiceStateHolder.setTranslating(currentState.mode == TranslationMode.SUBTITLE)
+
+        // Khởi động trước OCR + Translator ngay khi bật Service để lượt dịch đầu tiên tức thì
+        scheduleEngineWarmUp(
+            sourceLangCode = currentState.sourceLanguage.code,
+            targetLangCode = currentState.targetLanguage.code
+        )
     }
 
-    /**
-     * Gắn 3 lớp phủ theo đúng thứ tự Z-order trên WindowManager:
-     * 1. Dưới cùng: OverlayCanvasView (FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE) vẽ phụ đề & bóng thoại truyện.
-     * 2. Ở giữa: RoiSelectionView (chỉ hiện ở Video Mode để kéo thả / co giãn vùng phụ đề).
-     * 3. Trên cùng: FloatingControlView (nút nổi & menu điều khiển nhanh).
-     */
+    private fun scheduleEngineWarmUp(sourceLangCode: String, targetLangCode: String) {
+        warmUpJob?.cancel()
+        warmUpJob = lifecycleScope.launch {
+            val script = LanguageCatalog.resolveOcrScript(sourceLangCode)
+            launch { ocrProcessor?.warmUp(script) }
+            launch {
+                translatorRepository?.warmUp(
+                    sourceLangCode = sourceLangCode,
+                    targetLangCode = targetLangCode,
+                    onDownloadStateChanged = { downloading, msg ->
+                        ServiceStateHolder.setDownloadingModel(downloading, msg)
+                    }
+                )
+            }
+        }
+    }
+
     private fun attachOverlaysToWindowManager() {
         val canvasView = OverlayCanvasView(this)
         windowManager.addView(canvasView, OverlayCanvasView.createWindowLayoutParams())
@@ -215,9 +232,7 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
         val roiView = RoiSelectionView(
             context = this,
             windowManager = windowManager,
-            onRoiChanged = { outerScreenRect ->
-                overlayCanvasView?.updateRoiAvoidanceRect(outerScreenRect)
-            }
+            onRoiChanged = { _ -> }
         ).apply {
             bindLayoutParams(roiParams)
         }
@@ -252,9 +267,6 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
         roiSelectionView?.apply {
             visibility = if (isVideoMode) View.VISIBLE else View.GONE
             setLocked(state.isRoiLocked)
-            if (isVideoMode) {
-                overlayCanvasView?.updateRoiAvoidanceRect(getOuterScreenRect())
-            }
         }
 
         if (isVideoMode && state.isTranslating) {
@@ -262,7 +274,7 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
         } else {
             stopVideoPollingLoop()
             if (isVideoMode && !state.isTranslating) {
-                overlayCanvasView?.updateSubtitle(null)
+                overlayCanvasView?.updateSubtitleOverlay(null)
             }
         }
 
@@ -270,10 +282,11 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
     }
 
     /**
-     * Luồng Chế độ Video (Subtitle Mode):
-     * - Chụp & quét OCR định kỳ 750ms/lần (~1.33 lần/giây) chỉ trong vùng lõi ROI đã cắt.
-     * - So sánh độ tương đồng Levenshtein với câu trước (> 85% thì bỏ qua không dịch lại).
-     * - Tận dụng LruCache trong TranslatorRepository để hiển thị tức thì câu quen thuộc.
+     * Luồng Chế độ Video (Subtitle Mode) tốc độ cao:
+     * - Chu kỳ quét 450ms (~2.2 lần/giây) cho cảm giác phụ đề đổi gần như tức thì.
+     * - Khi đang vẽ chữ dịch đè lên chữ gốc, ẩn siêu nhanh 34ms đúng khoảnh khắc chụp frame rồi hiện lại ngay
+     *   để chụp sạch chữ gốc bên dưới mà mắt người gần như không thấy chớp.
+     * - Vẽ chữ dịch ĐÈ TRỰC TIẾP LÊN ĐÚNG TỌA ĐỘ & CỠ CHỮ GỐC (không bay nhảy lên xuống).
      */
     private fun ensureVideoPollingLoopRunning() {
         if (videoPollingJob?.isActive == true) return
@@ -307,41 +320,53 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
         val ocr = ocrProcessor ?: return
         val translator = translatorRepository ?: return
         val roiView = roiSelectionView ?: return
+        val canvasView = overlayCanvasView ?: return
 
         if (roiView.visibility != View.VISIBLE || roiView.width <= 16 || roiView.height <= 16) {
             return
         }
 
-        overlayCanvasView?.updateRoiAvoidanceRect(roiView.getOuterScreenRect())
         val cropScreenRect = roiView.getInnerCropScreenRect()
 
-        val roiBitmap = capture.captureRoiBitmap(
-            roiRect = cropScreenRect,
-            isScreenCoordinates = true
-        ) ?: return
+        // Ẩn siêu ngắn lớp chữ đè đúng lúc lấy khung hình để VirtualDisplay luôn chụp sạch chữ phụ đề gốc bên dưới
+        val needTempHide = canvasView.hasActiveSubtitle() && canvasView.visibility == View.VISIBLE
+        if (needTempHide) {
+            canvasView.visibility = View.INVISIBLE
+            delay(34)
+        }
 
-        val recognizedText = try {
-            ocr.recognizeSubtitle(roiBitmap, state.sourceLanguage.ocrScript)
+        val roiBitmap = try {
+            capture.captureRoiBitmap(
+                roiRect = cropScreenRect,
+                isScreenCoordinates = true
+            )
         } finally {
-            // Bắt buộc giải phóng Bitmap vùng ROI ngay sau khi OCR xong để tránh OOM
+            if (needTempHide) {
+                canvasView.visibility = View.VISIBLE
+            }
+        } ?: return
+
+        val ocrResult = try {
+            ocr.recognizeSubtitleWithBounds(roiBitmap, state.sourceLanguage.ocrScript)
+        } finally {
             if (!roiBitmap.isRecycled) {
                 roiBitmap.recycle()
             }
         }
 
-        if (recognizedText.isBlank()) {
+        if (ocrResult == null || ocrResult.text.isBlank()) {
             consecutiveEmptyRoiFrames++
             if (consecutiveEmptyRoiFrames >= 2) {
                 lastRecognizedSubtitle = ""
-                overlayCanvasView?.updateSubtitle(null)
+                canvasView.updateSubtitleOverlay(null)
             }
             return
         }
 
         consecutiveEmptyRoiFrames = 0
+        val recognizedText = ocrResult.text
         val currentPairKey = "${state.sourceLanguage.code}->${state.targetLanguage.code}"
 
-        // Nếu câu OCR mới giống > 85% câu vừa dịch ở cùng cặp ngôn ngữ thì bỏ qua để tiết kiệm CPU/Pin
         if (currentPairKey == lastSubtitlePairKey &&
             TextSimilarity.isSimilarAboveThreshold(
                 previous = lastRecognizedSubtitle,
@@ -354,6 +379,14 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
 
         lastRecognizedSubtitle = recognizedText
         lastSubtitlePairKey = currentPairKey
+
+        // Quy đổi tọa độ chữ gốc từ hệ tọa độ ROI sang hệ tọa độ màn hình vật lý
+        val screenBoundingBox = Rect(
+            cropScreenRect.left + ocrResult.localBoundingBox.left,
+            cropScreenRect.top + ocrResult.localBoundingBox.top,
+            cropScreenRect.left + ocrResult.localBoundingBox.right,
+            cropScreenRect.top + ocrResult.localBoundingBox.bottom
+        )
 
         val translationResult = translator.translate(
             text = recognizedText,
@@ -369,7 +402,16 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
                 if (ServiceStateHolder.state.value.mode == TranslationMode.SUBTITLE &&
                     ServiceStateHolder.state.value.isTranslating
                 ) {
-                    overlayCanvasView?.updateSubtitle(translated)
+                    canvasView.updateSubtitleOverlay(
+                        TranslatedTextOverlay(
+                            originalText = recognizedText,
+                            translatedText = translated,
+                            boundingBox = screenBoundingBox,
+                            backgroundColor = Color.argb(232, 10, 14, 23),
+                            textColor = Color.WHITE,
+                            sourceTextSizePx = ocrResult.sourceTextSizePx
+                        )
+                    )
                 }
             }
             .onFailure {
@@ -378,11 +420,10 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
     }
 
     /**
-     * Luồng Chế độ Truyện tranh (Comic Mode) theo yêu cầu ("Dịch trang này"):
-     * 1. Ẩn tạm nút nổi & lớp chữ cũ trong ~95ms để chụp trang truyện sạch 100%.
-     * 2. Quét OCR toàn màn hình, gom nhóm các dòng trong cùng khung thoại & lấy mẫu màu viền.
-     * 3. Dịch hàng loạt qua TranslatorRepository (có LruCache + tự động tải model nếu thiếu).
-     * 4. Vẽ đè lớp nền + chữ tiếng Việt auto-size lên đúng vị trí Rect gốc trên OverlayCanvasView.
+     * Luồng Chế độ Truyện tranh (Comic Mode) tốc độ cao:
+     * - Ẩn nút nổi siêu nhanh 45ms để chụp sạch trang truyện.
+     * - Downscale ảnh OCR 960px + dịch song song tất cả bóng thoại cùng lúc.
+     * - Vẽ chữ dịch đè khít lên từng khung chữ gốc với cỡ chữ bằng đúng phông chữ gốc.
      */
     private fun triggerComicPageTranslation() {
         if (comicTranslateJob?.isActive == true) return
@@ -397,16 +438,14 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
             ServiceStateHolder.setComicOverlayVisible(false)
 
             try {
-                // Ẩn lớp chữ cũ và nút nổi trước khi chụp để ảnh chụp không bị dính giao diện của chính app
                 overlayCanvasView?.clearAllOverlays()
                 overlayCanvasView?.setStatusBanner(null)
                 floatingControlView?.visibility = View.INVISIBLE
 
-                delay(95)
+                delay(45)
 
                 val fullBitmap = capture.captureFullScreenBitmap()
 
-                // Khôi phục lại nút nổi ngay sau khi chụp xong khung hình
                 floatingControlView?.visibility = View.VISIBLE
 
                 if (fullBitmap == null) {
@@ -414,7 +453,7 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
                     return@launch
                 }
 
-                overlayCanvasView?.setStatusBanner("⏳ Đang nhận diện & dịch trang truyện...")
+                overlayCanvasView?.setStatusBanner("⚡ Đang dịch nhanh trang truyện...")
 
                 val systemInsets = capture.querySystemBarInsets()
                 val clusters = try {
@@ -425,7 +464,6 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
                         bottomSystemInsetPx = systemInsets.bottom
                     )
                 } finally {
-                    // Giải phóng ngay Bitmap toàn màn hình (~10MB) sau khi OCR & lấy mẫu màu xong
                     if (!fullBitmap.isRecycled) {
                         fullBitmap.recycle()
                     }
@@ -459,7 +497,8 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
                                 translatedText = viText,
                                 boundingBox = cluster.boundingBox,
                                 backgroundColor = cluster.backgroundColor,
-                                textColor = cluster.textColor
+                                textColor = cluster.textColor,
+                                sourceTextSizePx = cluster.sourceTextSizePx
                             )
                         }
 
@@ -478,7 +517,7 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
         }
     }
 
-    private fun showTemporaryBanner(message: String, durationMs: Long = 2600L) {
+    private fun showTemporaryBanner(message: String, durationMs: Long = 2200L) {
         transientBannerJob?.cancel()
         transientBannerJob = lifecycleScope.launch {
             ServiceStateHolder.setStatusMessage(message)
@@ -497,7 +536,7 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
         val next = !ServiceStateHolder.state.value.isTranslating
         ServiceStateHolder.setTranslating(next)
         if (!next) {
-            overlayCanvasView?.updateSubtitle(null)
+            overlayCanvasView?.updateSubtitleOverlay(null)
         }
     }
 
@@ -523,7 +562,6 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
         ServiceStateHolder.setComicOverlayVisible(false)
         overlayCanvasView?.clearAllOverlays()
 
-        // Khi chuyển sang Video Mode thì bật sẵn quét phụ đề; sang Comic Mode thì chờ người dùng bấm "Dịch trang này"
         ServiceStateHolder.setTranslating(mode == TranslationMode.SUBTITLE)
 
         lifecycleScope.launch {
@@ -656,6 +694,8 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
         comicTranslateJob = null
         transientBannerJob?.cancel()
         transientBannerJob = null
+        warmUpJob?.cancel()
+        warmUpJob = null
 
         floatingControlView?.let { view ->
             if (view.isAttachedToWindow) {
@@ -700,8 +740,8 @@ class ScreenTranslateService : LifecycleService(), FloatingControlView.Callbacks
     companion object {
         private const val TAG = "ScreenTranslateService"
 
-        // Chu kỳ quét phụ đề Video Mode: 750ms (~1.33 lần/giây, nằm trong ngưỡng chuẩn 1–2 lần/giây)
-        private const val VIDEO_SCAN_INTERVAL_MS = 750L
+        // Tối ưu chu kỳ quét phụ đề Video Mode xuống 450ms (~2.2 lần/giây) cho tốc độ phản hồi tức thì
+        private const val VIDEO_SCAN_INTERVAL_MS = 450L
         private const val SUBTITLE_SIMILARITY_THRESHOLD = 0.85
 
         const val ACTION_START = "com.screentranslator.app.action.START"

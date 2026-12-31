@@ -29,6 +29,15 @@ interface TranslatorRepository {
         onDownloadStateChanged: ((isDownloading: Boolean, statusMessage: String?) -> Unit)? = null
     ): Result<List<String>>
 
+    /**
+     * Khởi động trước Translator & kiểm tra model ngầm ngay khi bật Service để lần dịch đầu tiên tức thì.
+     */
+    suspend fun warmUp(
+        sourceLangCode: String,
+        targetLangCode: String,
+        onDownloadStateChanged: ((isDownloading: Boolean, statusMessage: String?) -> Unit)? = null
+    )
+
     fun invalidateVerifiedModel(langCode: String)
 
     fun clearCache()

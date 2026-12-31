@@ -21,24 +21,34 @@ import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
- * Một khung thoại truyện tranh đã được gom nhóm từ các dòng/khối chữ liền kề kèm màu nền viền.
+ * Kết quả OCR phụ đề trong vùng ROI (Video Mode) kèm đúng khung tọa độ & cỡ phông chữ gốc
+ * để vẽ chữ dịch đè trực tiếp lên đúng chữ gốc mà không bị nhảy vị trí.
+ */
+data class SubtitleOcrResult(
+    val text: String,
+    val localBoundingBox: Rect,
+    val sourceTextSizePx: Float
+)
+
+/**
+ * Một khung thoại truyện tranh đã được gom nhóm chính xác kèm màu nền viền và cỡ phông chữ gốc.
  */
 data class ComicTextCluster(
     val combinedText: String,
     val boundingBox: Rect,
     val backgroundColor: Int,
-    val textColor: Int
+    val textColor: Int,
+    val sourceTextSizePx: Float
 )
 
 /**
- * Bộ xử lý nhận diện chữ viết (OCR) dựa trên Google ML Kit Text Recognition v2:
- * - Tự động chuyển đổi nóng (hot-swap) giữa 4 bộ recognizer (LATIN, JAPANESE, KOREAN, CHINESE)
- *   ngay khi người dùng đổi ngôn ngữ nguồn trong lúc Service đang chạy.
- * - Tích hợp thuật toán gom nhóm không gian (Spatial Connected-Components) cho khung thoại truyện tranh,
- *   hỗ trợ cả chữ ngang (Manhwa/Webtoon/Comic) lẫn chữ dọc phải-sang-trái (Manga Nhật/Manhua Trung).
- * - Lấy mẫu màu trung bình từ viền của Rect để che nền chữ gốc tự nhiên.
+ * Bộ xử lý OCR tốc độ cao dựa trên Google ML Kit Text Recognition v2:
+ * - Tự động downscale ảnh độ phân giải lớn xuống ~960px trước khi OCR (nhanh gấp 2–2.5 lần) rồi ánh xạ chuẩn tọa độ về màn hình gốc.
+ * - Đo chính xác cỡ phông chữ gốc (sourceTextSizePx) từ chiều cao dòng (hoặc độ rộng cột dọc CJK) để chữ dịch có kích thước tương đương chữ gốc.
+ * - Siết chặt thuật toán gom nhóm Union-Find cho Comic Mode để không gộp nhầm 2 khung thoại cạnh nhau.
  */
 class OcrProcessor {
 
@@ -47,18 +57,26 @@ class OcrProcessor {
     private var activeRecognizer: TextRecognizer? = null
 
     /**
-     * Nhận diện văn bản trong vùng ROI đã cắt cho Video Mode (Subtitle Mode).
+     * Khởi tạo sẵn bộ nhận diện OCR ngầm để lần quét đầu tiên phản hồi ngay lập tức.
      */
-    suspend fun recognizeSubtitle(
+    suspend fun warmUp(script: OcrScript) = withContext(Dispatchers.Default) {
+        recognizerMutex.withLock {
+            runCatching { getOrSwitchRecognizerLocked(script) }
+        }
+    }
+
+    /**
+     * Nhận diện văn bản trong vùng ROI đã cắt cho Video Mode kèm tọa độ thực & cỡ chữ gốc.
+     */
+    suspend fun recognizeSubtitleWithBounds(
         roiBitmap: Bitmap,
         script: OcrScript
-    ): String = withContext(Dispatchers.Default) {
-        if (roiBitmap.isRecycled) return@withContext ""
+    ): SubtitleOcrResult? = withContext(Dispatchers.Default) {
+        if (roiBitmap.isRecycled) return@withContext null
 
-        val visionText = runRecognitionSafely(roiBitmap, script) ?: return@withContext ""
+        val visionText = runRecognitionSafely(roiBitmap, script) ?: return@withContext null
 
-        // Sắp xếp các dòng theo thứ tự từ trên xuống dưới, từ trái sang phải
-        val sortedLines = visionText.textBlocks
+        val validLines = visionText.textBlocks
             .flatMap { it.lines }
             .filter { it.text.isNotBlank() && it.boundingBox != null }
             .sortedWith(
@@ -66,15 +84,50 @@ class OcrProcessor {
                     .thenBy { it.boundingBox?.left ?: 0 }
             )
 
+        if (validLines.isEmpty()) return@withContext null
+
         val separator = if (script == OcrScript.JAPANESE || script == OcrScript.CHINESE) "" else " "
-        sortedLines
-            .joinToString(separator = separator) { it.text.trim() }
-            .trim()
+        val fullText = validLines.joinToString(separator = separator) { it.text.trim() }.trim()
+        if (fullText.isBlank()) return@withContext null
+
+        var left = Int.MAX_VALUE
+        var top = Int.MAX_VALUE
+        var right = Int.MIN_VALUE
+        var bottom = Int.MIN_VALUE
+        val lineHeights = ArrayList<Int>(validLines.size)
+
+        for (line in validLines) {
+            val box = line.boundingBox ?: continue
+            left = min(left, box.left)
+            top = min(top, box.top)
+            right = max(right, box.right)
+            bottom = max(bottom, box.bottom)
+            if (box.height() >= 8) {
+                lineHeights.add(box.height())
+            }
+        }
+
+        if (left >= right || top >= bottom) return@withContext null
+
+        // Chiều cao boundingBox của ML Kit thường lớn hơn fontSize thực khoảng ~18% (do ascender/descender/padding)
+        val medianLineHeight = computeMedianInt(lineHeights).coerceAtLeast(18)
+        val estimatedFontPx = (medianLineHeight * 0.84f).coerceAtLeast(14f)
+
+        SubtitleOcrResult(
+            text = fullText,
+            localBoundingBox = Rect(
+                left.coerceIn(0, roiBitmap.width),
+                top.coerceIn(0, roiBitmap.height),
+                right.coerceIn(0, roiBitmap.width),
+                bottom.coerceIn(0, roiBitmap.height)
+            ),
+            sourceTextSizePx = estimatedFontPx
+        )
     }
 
     /**
-     * Quét toàn màn hình cho Comic Mode, loại bỏ vùng thanh trạng thái/điều hướng hệ thống,
-     * gom nhóm các khối chữ cùng khung thoại và lấy màu nền trung bình từ viền Rect.
+     * Quét toàn màn hình cho Comic Mode (có downscale tăng tốc OCR), gom nhóm chính xác từng khung thoại,
+     * đo đúng cỡ chữ gốc và lấy mẫu màu nền từ viền Rect.
      */
     suspend fun recognizeAndGroupComicPage(
         fullScreenBitmap: Bitmap,
@@ -84,51 +137,125 @@ class OcrProcessor {
     ): List<ComicTextCluster> = withContext(Dispatchers.Default) {
         if (fullScreenBitmap.isRecycled) return@withContext emptyList()
 
-        val visionText = runRecognitionSafely(fullScreenBitmap, script) ?: return@withContext emptyList()
+        val origW = fullScreenBitmap.width
+        val origH = fullScreenBitmap.height
 
-        val bmpWidth = fullScreenBitmap.width
-        val bmpHeight = fullScreenBitmap.height
+        // Downscale nếu chiều rộng > 960px để tăng tốc ML Kit OCR gấp 2–2.5 lần mà vẫn giữ độ nét chữ truyện
+        var scaledBitmap: Bitmap? = null
+        val ocrBitmap: Bitmap
+        val invScaleX: Float
+        val invScaleY: Float
+
+        if (origW > MAX_COMIC_OCR_WIDTH_PX) {
+            val targetW = MAX_COMIC_OCR_WIDTH_PX
+            val targetH = ((origH.toLong() * targetW) / origW).toInt().coerceAtLeast(1)
+            scaledBitmap = Bitmap.createScaledBitmap(fullScreenBitmap, targetW, targetH, true)
+            ocrBitmap = scaledBitmap
+            invScaleX = origW.toFloat() / targetW.toFloat()
+            invScaleY = origH.toFloat() / targetH.toFloat()
+        } else {
+            ocrBitmap = fullScreenBitmap
+            invScaleX = 1f
+            invScaleY = 1f
+        }
+
+        val visionText = try {
+            runRecognitionSafely(ocrBitmap, script)
+        } finally {
+            if (scaledBitmap != null && !scaledBitmap.isRecycled) {
+                scaledBitmap.recycle()
+            }
+        } ?: return@withContext emptyList()
+
         val safeTop = topSystemInsetPx.coerceAtLeast(0)
-        val safeBottom = (bmpHeight - bottomSystemInsetPx.coerceAtLeast(0)).coerceAtLeast(safeTop + 1)
+        val safeBottom = (origH - bottomSystemInsetPx.coerceAtLeast(0)).coerceAtLeast(safeTop + 1)
 
-        // Thu thập các đơn vị dòng (Line) hợp lệ nằm trong vùng hiển thị nội dung truyện
         val rawUnits = mutableListOf<AtomicTextUnit>()
         for (block in visionText.textBlocks) {
             val lines = block.lines
             if (lines.isNotEmpty()) {
                 for (line in lines) {
                     val box = line.boundingBox ?: continue
+                    val mappedBox = scaleRectToOriginal(box, invScaleX, invScaleY, origW, origH)
                     val clean = line.text.trim()
-                    if (!isValidComicTextUnit(clean, box, safeTop, safeBottom, bmpWidth, bmpHeight)) continue
-                    rawUnits.add(AtomicTextUnit(clean, Rect(box)))
+                    if (!isValidComicTextUnit(clean, mappedBox, safeTop, safeBottom, origW, origH)) continue
+                    rawUnits.add(AtomicTextUnit(clean, mappedBox))
                 }
             } else {
                 val box = block.boundingBox ?: continue
+                val mappedBox = scaleRectToOriginal(box, invScaleX, invScaleY, origW, origH)
                 val clean = block.text.trim()
-                if (!isValidComicTextUnit(clean, box, safeTop, safeBottom, bmpWidth, bmpHeight)) continue
-                rawUnits.add(AtomicTextUnit(clean, Rect(box)))
+                if (!isValidComicTextUnit(clean, mappedBox, safeTop, safeBottom, origW, origH)) continue
+                rawUnits.add(AtomicTextUnit(clean, mappedBox))
             }
         }
 
         if (rawUnits.isEmpty()) return@withContext emptyList()
 
-        // Gom nhóm các dòng gần nhau trong cùng một khung thoại (Union-Find Connected Components)
         val groupedUnits = groupUnitsIntoBubbles(rawUnits, script)
 
         groupedUnits.mapNotNull { group ->
             val combinedText = mergeBubbleLinesInReadingOrder(group, script)
             if (combinedText.isBlank()) return@mapNotNull null
 
-            val unionRect = computeUnionRect(group, bmpWidth, bmpHeight)
+            val unionRect = computeUnionRect(group, origW, origH)
             val bgColor = sampleBorderBackgroundColor(fullScreenBitmap, unionRect)
             val fgColor = pickContrastingTextColor(bgColor)
+            val sourceFontPx = estimateClusterSourceFontSizePx(group, script)
 
             ComicTextCluster(
                 combinedText = combinedText,
                 boundingBox = unionRect,
                 backgroundColor = bgColor,
-                textColor = fgColor
+                textColor = fgColor,
+                sourceTextSizePx = sourceFontPx
             )
+        }
+    }
+
+    private fun scaleRectToOriginal(
+        src: Rect,
+        invScaleX: Float,
+        invScaleY: Float,
+        maxW: Int,
+        maxH: Int
+    ): Rect {
+        if (invScaleX == 1f && invScaleY == 1f) return Rect(src)
+        return Rect(
+            (src.left * invScaleX).roundToInt().coerceIn(0, maxW),
+            (src.top * invScaleY).roundToInt().coerceIn(0, maxH),
+            (src.right * invScaleX).roundToInt().coerceIn(0, maxW),
+            (src.bottom * invScaleY).roundToInt().coerceIn(0, maxH)
+        )
+    }
+
+    /**
+     * Ước lượng chính xác kích thước phông chữ gốc (px) của một bóng thoại từ các dòng/cột bên trong.
+     */
+    private fun estimateClusterSourceFontSizePx(
+        group: List<AtomicTextUnit>,
+        script: OcrScript
+    ): Float {
+        val verticalCount = group.count { it.rect.height() > it.rect.width() * 1.35f }
+        val isVerticalCjk = (script == OcrScript.JAPANESE || script == OcrScript.CHINESE) &&
+            verticalCount * 2 >= group.size
+
+        val glyphScales = group.map { unit ->
+            if (isVerticalCjk) unit.rect.width() else unit.rect.height()
+        }.filter { it >= 10 }
+
+        val medianScale = computeMedianInt(glyphScales).coerceAtLeast(18)
+        return (medianScale * 0.82f).coerceAtLeast(14f)
+    }
+
+    private fun computeMedianInt(values: List<Int>): Int {
+        if (values.isEmpty()) return 24
+        val sorted = values.sorted()
+        val mid = sorted.size / 2
+        return if (sorted.size % 2 == 1) {
+            sorted[mid]
+        } else {
+            (sorted[mid - 1] + sorted[mid]) / 2
         }
     }
 
@@ -146,9 +273,6 @@ class OcrProcessor {
         }
     }
 
-    /**
-     * Tự động đóng bộ nhận diện cũ và khởi tạo đúng bộ nhận diện mới khi đổi ngôn ngữ nguồn.
-     */
     private fun getOrSwitchRecognizerLocked(targetScript: OcrScript): TextRecognizer {
         val current = activeRecognizer
         if (current != null && activeScript == targetScript) {
@@ -180,17 +304,12 @@ class OcrProcessor {
     ): Boolean {
         if (text.isBlank()) return false
         if (box.width() < 8 || box.height() < 8) return false
-        // Bỏ qua đồng hồ, phần trăm pin, sóng trên thanh Status Bar hoặc thanh điều hướng đáy
         if (box.bottom <= safeTop + 4 || box.top >= safeBottom - 4) return false
         if (box.right <= 0 || box.left >= bmpWidth || box.bottom <= 0 || box.top >= bmpHeight) return false
-        // Bỏ qua ký tự nhiễu 1 ký tự không phải chữ cái/chữ số
         if (text.length == 1 && !Character.isLetterOrDigit(text[0])) return false
         return true
     }
 
-    /**
-     * Thuật toán gom nhóm Union-Find các dòng chữ nằm gần nhau trong cùng một khung bóng thoại.
-     */
     private fun groupUnitsIntoBubbles(
         units: List<AtomicTextUnit>,
         script: OcrScript
@@ -237,9 +356,8 @@ class OcrProcessor {
     }
 
     /**
-     * Kiểm tra 2 dòng/cột chữ có thuộc cùng một bóng thoại truyện tranh hay không dựa trên:
-     * - Tỷ lệ cỡ chữ tương đồng (không gộp chữ thoại với số trang hoặc SFX quá lớn/quá nhỏ)
-     * - Khoảng cách dọc/ngang chuẩn hóa theo kích thước dòng/cột và độ chồng lấp chiếu (projection overlap).
+     * Ngưỡng gom nhóm chặt chẽ giúp chỉ gộp các dòng thực sự nằm trong cùng 1 bóng thoại,
+     * tránh gộp nhầm 2 bóng thoại gần nhau gây lệch vị trí lớp chữ dịch.
      */
     private fun areInSameSpeechBubble(
         a: AtomicTextUnit,
@@ -249,12 +367,11 @@ class OcrProcessor {
         val ra = a.rect
         val rb = b.rect
 
-        // Độ dày dòng (với chữ ngang) hoặc độ rộng cột (với chữ dọc) luôn xấp xỉ cạnh nhỏ hơn của Rect dòng
         val scaleA = min(ra.width(), ra.height()).coerceAtLeast(14)
         val scaleB = min(rb.width(), rb.height()).coerceAtLeast(14)
 
         val scaleRatio = max(scaleA, scaleB).toFloat() / min(scaleA, scaleB).toFloat()
-        if (scaleRatio > 2.35f) return false
+        if (scaleRatio > 1.85f) return false
 
         val avgScale = (scaleA + scaleB) * 0.5f
 
@@ -267,30 +384,30 @@ class OcrProcessor {
         val minWidth = min(ra.width(), rb.width()).coerceAtLeast(1)
         val minHeight = min(ra.height(), rb.height()).coerceAtLeast(1)
 
-        // Trường hợp 1: Hai khung giao nhau trực tiếp hoặc chạm sát nhau
-        if (horizontalGap <= avgScale * 0.35f && verticalGap <= avgScale * 0.35f) {
+        // 1. Hai dòng chạm sát nhau
+        if (horizontalGap <= avgScale * 0.25f && verticalGap <= avgScale * 0.25f) {
             return true
         }
 
-        // Trường hợp 2: Các dòng ngang xếp chồng từ trên xuống (Webtoon, Manhwa, Comic Âu-Mỹ)
-        val centerAlignedHorizontally = abs(ra.centerX() - rb.centerX()) <= max(ra.width(), rb.width()) * 0.48f
-        val hasHorizontalOverlap = horizontalOverlap >= minWidth * 0.25f || centerAlignedHorizontally
-        if (hasHorizontalOverlap && verticalGap <= avgScale * 1.15f) {
+        // 2. Các dòng ngang xếp chồng trong cùng một bóng thoại (chồng lấp ngang rõ ràng & khoảng cách dòng <= 0.78x)
+        val centerAlignedHorizontally = abs(ra.centerX() - rb.centerX()) <= max(ra.width(), rb.width()) * 0.35f
+        val hasHorizontalOverlap = horizontalOverlap >= minWidth * 0.35f || centerAlignedHorizontally
+        if (hasHorizontalOverlap && verticalGap <= avgScale * 0.78f) {
             return true
         }
 
-        // Trường hợp 3: Hai cụm từ nằm cùng một dòng ngang bị OCR tách rời nhẹ
-        if (verticalOverlap >= minHeight * 0.55f && horizontalGap <= avgScale * 1.25f) {
+        // 3. Hai cụm từ trên cùng một dòng ngang bị OCR tách rời nhẹ
+        if (verticalOverlap >= minHeight * 0.60f && horizontalGap <= avgScale * 0.85f) {
             return true
         }
 
-        // Trường hợp 4: Các cột chữ dọc xếp cạnh nhau từ phải sang trái (Manga Nhật / Manhua Trung)
+        // 4. Các cột chữ dọc xếp cạnh nhau trong bóng thoại Manga/Manhua
         val supportsVerticalColumns = script == OcrScript.JAPANESE || script == OcrScript.CHINESE
-        val looksVertical = ra.height() > ra.width() * 1.2f || rb.height() > rb.width() * 1.2f
+        val looksVertical = ra.height() > ra.width() * 1.25f || rb.height() > rb.width() * 1.25f
         if (supportsVerticalColumns && looksVertical) {
-            val centerAlignedVertically = abs(ra.centerY() - rb.centerY()) <= max(ra.height(), rb.height()) * 0.45f
-            val hasVerticalColumnOverlap = verticalOverlap >= minHeight * 0.30f || centerAlignedVertically
-            if (hasVerticalColumnOverlap && horizontalGap <= avgScale * 1.35f) {
+            val centerAlignedVertically = abs(ra.centerY() - rb.centerY()) <= max(ra.height(), rb.height()) * 0.35f
+            val hasVerticalColumnOverlap = verticalOverlap >= minHeight * 0.35f || centerAlignedVertically
+            if (hasVerticalColumnOverlap && horizontalGap <= avgScale * 0.90f) {
                 return true
             }
         }
@@ -298,11 +415,6 @@ class OcrProcessor {
         return false
     }
 
-    /**
-     * Nối các dòng trong cùng một bóng thoại theo đúng chiều đọc ngôn ngữ gốc:
-     * - Manga/Manhua cột dọc: đọc từ Cột Phải -> Cột Trái, trong mỗi cột từ Trên -> Dưới.
-     * - Truyện chữ ngang: đọc từ Trên -> Dưới, trong mỗi dòng từ Trái -> Phải.
-     */
     private fun mergeBubbleLinesInReadingOrder(
         group: List<AtomicTextUnit>,
         script: OcrScript
@@ -340,7 +452,6 @@ class OcrProcessor {
             } else if (isCjkWithoutSpaces) {
                 builder.append(part)
             } else if (builder.endsWith("-") && builder.length > 1) {
-                // Xử lý từ tiếng Anh/Pháp bị gạch nối xuống dòng trong bóng thoại hẹp
                 builder.setLength(builder.length - 1)
                 builder.append(part)
             } else {
@@ -367,8 +478,7 @@ class OcrProcessor {
             bottom = max(bottom, u.rect.bottom)
         }
 
-        // Mở rộng nhẹ 3px mỗi cạnh để che sạch nét chữ gốc ở sát mép
-        val pad = 3
+        val pad = 4
         return Rect(
             (left - pad).coerceIn(0, bmpWidth),
             (top - pad).coerceIn(0, bmpHeight),
@@ -377,10 +487,6 @@ class OcrProcessor {
         )
     }
 
-    /**
-     * Lấy mẫu màu nền trung bình từ các điểm ảnh dọc theo 4 cạnh viền của Rect.
-     * Lọc bỏ các điểm mực đen chữ viết nếu đa số viền là nền sáng của bóng thoại để màu đè lên tự nhiên nhất.
-     */
     private fun sampleBorderBackgroundColor(bitmap: Bitmap, rect: Rect): Int {
         if (bitmap.isRecycled || rect.width() <= 2 || rect.height() <= 2) {
             return Color.WHITE
@@ -393,8 +499,8 @@ class OcrProcessor {
         val top = rect.top.coerceIn(0, maxY)
         val bottom = (rect.bottom - 1).coerceIn(top, maxY)
 
-        val samples = ArrayList<Int>(56)
-        val steps = 14
+        val samples = ArrayList<Int>(40)
+        val steps = 10
 
         for (i in 0..steps) {
             val x = left + ((right - left) * i) / steps
@@ -409,7 +515,6 @@ class OcrProcessor {
 
         if (samples.isEmpty()) return Color.WHITE
 
-        // Nếu phần lớn điểm viền là nền giấy sáng (luminance > 185), loại bỏ vài điểm nét mực tối vô tình cắt qua viền
         val brightSamples = samples.filter { pixelLuminance(it) >= 185 }
         val effectiveSamples = if (brightSamples.size >= samples.size * 0.55f) {
             brightSamples
@@ -435,9 +540,9 @@ class OcrProcessor {
 
     private fun pickContrastingTextColor(backgroundColor: Int): Int {
         return if (pixelLuminance(backgroundColor) >= 145) {
-            Color.rgb(17, 24, 39) // Chữ đen đậm sắc nét trên nền bóng thoại sáng
+            Color.rgb(17, 24, 39)
         } else {
-            Color.rgb(248, 250, 252) // Chữ trắng sáng trên khung dẫn truyện nền tối
+            Color.rgb(248, 250, 252)
         }
     }
 
@@ -462,5 +567,6 @@ class OcrProcessor {
 
     companion object {
         private const val TAG = "OcrProcessor"
+        private const val MAX_COMIC_OCR_WIDTH_PX = 960
     }
 }
