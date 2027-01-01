@@ -137,6 +137,65 @@ class MlKitTranslatorRepository(
         }
     }
 
+    override suspend fun translateProgressive(
+        texts: List<String>,
+        sourceLangCode: String,
+        targetLangCode: String,
+        onDownloadStateChanged: ((isDownloading: Boolean, statusMessage: String?) -> Unit)?,
+        onItemTranslated: (index: Int, translatedText: String) -> Unit
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        if (texts.isEmpty()) return@withContext Result.success(Unit)
+        if (sourceLangCode == targetLangCode) {
+            texts.forEachIndexed { idx, txt -> onItemTranslated(idx, txt) }
+            return@withContext Result.success(Unit)
+        }
+
+        return@withContext try {
+            val translator = ensureTranslatorAndModelReady(
+                sourceLangCode = sourceLangCode,
+                targetLangCode = targetLangCode,
+                onDownloadStateChanged = onDownloadStateChanged
+            )
+
+            // Bước 1: Trả ngay lập tức (0ms) tất cả các khối đã có sẵn trong LruCache
+            val pendingIndices = ArrayList<Int>(texts.size)
+            for (i in texts.indices) {
+                val cleaned = texts[i].trim()
+                if (cleaned.isEmpty()) continue
+                val cacheKey = buildCacheKey(sourceLangCode, targetLangCode, cleaned)
+                val cached = synchronized(cacheLock) { translationCache.get(cacheKey) }
+                if (cached != null) {
+                    onItemTranslated(i, cached)
+                } else {
+                    pendingIndices.add(i)
+                }
+            }
+
+            // Bước 2: Dịch song song các khối còn lại, ưu tiên khối ngắn (tiêu đề/bóng thoại) lên trước
+            // để màn hình hiện chữ tiếng Việt tức thì chỉ sau ~0.2 giây
+            val sortedPending = pendingIndices.sortedBy { texts[it].length }
+            coroutineScope {
+                sortedPending.map { idx ->
+                    async {
+                        val cleaned = texts[idx].trim()
+                        val cacheKey = buildCacheKey(sourceLangCode, targetLangCode, cleaned)
+                        val translated = runCatching {
+                            translator.translate(cleaned).await().trim()
+                        }.getOrDefault(cleaned)
+
+                        val finalText = translated.ifEmpty { cleaned }
+                        synchronized(cacheLock) { translationCache.put(cacheKey, finalText) }
+                        onItemTranslated(idx, finalText)
+                    }
+                }.awaitAll()
+            }
+            Result.success(Unit)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Lỗi dịch progressive ML Kit ($sourceLangCode -> $targetLangCode)", t)
+            Result.failure(t)
+        }
+    }
+
     private suspend fun ensureTranslatorAndModelReady(
         sourceLangCode: String,
         targetLangCode: String,

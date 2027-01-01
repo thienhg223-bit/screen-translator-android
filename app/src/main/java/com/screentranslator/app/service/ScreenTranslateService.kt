@@ -566,41 +566,44 @@ class ScreenTranslateService :
                 }
 
                 val sourceTexts = clusters.map { it.combinedText }
-                val batchResult = translator.translateBatch(
+                val progressiveOverlays = arrayOfNulls<TranslatedTextOverlay>(clusters.size)
+                val overlayUpdateLock = Any()
+
+                val progressiveResult = translator.translateProgressive(
                     texts = sourceTexts,
                     sourceLangCode = state.sourceLanguage.code,
                     targetLangCode = state.targetLanguage.code,
                     onDownloadStateChanged = { downloading, msg ->
                         ServiceStateHolder.setDownloadingModel(downloading, msg)
+                    },
+                    onItemTranslated = { idx, translated ->
+                        val viText = translated.trim()
+                        if (viText.isNotEmpty() && ServiceStateHolder.state.value.mode == TranslationMode.COMIC) {
+                            val cluster = clusters[idx]
+                            val snapshot = synchronized(overlayUpdateLock) {
+                                progressiveOverlays[idx] = TranslatedTextOverlay(
+                                    originalText = cluster.combinedText,
+                                    translatedText = viText,
+                                    boundingBox = cluster.boundingBox,
+                                    backgroundColor = cluster.backgroundColor,
+                                    textColor = cluster.textColor,
+                                    sourceTextSizePx = cluster.sourceTextSizePx,
+                                    isParagraphLeftAligned = cluster.isParagraphLeftAligned
+                                )
+                                progressiveOverlays.filterNotNull()
+                            }
+                            overlayCanvasView?.setStatusBanner(null)
+                            overlayCanvasView?.showComicOverlays(snapshot)
+                            ServiceStateHolder.setComicOverlayVisible(snapshot.isNotEmpty())
+                        }
                     }
                 )
 
                 overlayCanvasView?.setStatusBanner(null)
 
-                batchResult
-                    .onSuccess { translatedList ->
-                        val overlays = clusters.mapIndexedNotNull { idx, cluster ->
-                            val viText = translatedList.getOrNull(idx)?.trim().orEmpty()
-                            if (viText.isEmpty()) null
-                            else TranslatedTextOverlay(
-                                originalText = cluster.combinedText,
-                                translatedText = viText,
-                                boundingBox = cluster.boundingBox,
-                                backgroundColor = cluster.backgroundColor,
-                                textColor = cluster.textColor,
-                                sourceTextSizePx = cluster.sourceTextSizePx,
-                                isParagraphLeftAligned = cluster.isParagraphLeftAligned
-                            )
-                        }
-
-                        if (ServiceStateHolder.state.value.mode == TranslationMode.COMIC) {
-                            overlayCanvasView?.showComicOverlays(overlays)
-                            ServiceStateHolder.setComicOverlayVisible(overlays.isNotEmpty())
-                        }
-                    }
-                    .onFailure {
-                        showTemporaryBanner("Tải gói dịch thất bại. Vui lòng kiểm tra kết nối Internet.")
-                    }
+                progressiveResult.onFailure {
+                    showTemporaryBanner("Tải gói dịch thất bại. Vui lòng kiểm tra kết nối Internet.")
+                }
             } finally {
                 floatingControlView?.visibility = View.VISIBLE
                 ServiceStateHolder.setComicBusy(false)
@@ -876,8 +879,8 @@ class ScreenTranslateService :
     companion object {
         private const val TAG = "ScreenTranslateService"
 
-        private const val VIDEO_SCAN_INTERVAL_MS = 450L
-        private const val AUDIO_PARTIAL_DEBOUNCE_MS = 150L
+        private const val VIDEO_SCAN_INTERVAL_MS = 280L
+        private const val AUDIO_PARTIAL_DEBOUNCE_MS = 120L
         private const val SUBTITLE_SIMILARITY_THRESHOLD = 0.85
 
         const val ACTION_START = "com.screentranslator.app.action.START"

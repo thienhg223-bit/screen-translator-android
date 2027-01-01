@@ -253,12 +253,15 @@ class OverlayCanvasView(context: Context) : View(context) {
         canvas.restore()
     }
 
+    private val mediumTypeface: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+    private val boldTypeface: Typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+
     /**
      * Comic & Web Page Mode:
      * - Vẽ hộp nền đục 100% ĐÈ CHÍNH XÁC 1:1 lên tọa độ chữ gốc.
-     * - Giữ nguyên kích thước phông chữ gốc (chỉ thu nhỏ khi thực sự vượt quá chiều cao/rộng cho phép).
-     * - Đoạn văn web dài nhiều dòng tự căn lề TRÁI và bắt đầu từ mép trên giống trang gốc;
-     *   tiêu đề ngắn & bóng thoại truyện tranh tự căn GIỮA.
+     * - Giữ nguyên kích thước phông chữ gốc (hệ số 1.18x Cap-Height đã chuẩn hóa), cỡ tối thiểu 12sp rõ nét.
+     * - Cho phép hộp tiêu đề ngắn mở rộng nhẹ chiều ngang (+25%) & chiều dọc (+32%) để tiếng Việt có dấu
+     *   giữ nguyên đúng cỡ chữ gốc thay vì bị ép thu nhỏ.
      */
     private fun drawComicInPlaceOverSource(
         canvas: Canvas,
@@ -268,8 +271,9 @@ class OverlayCanvasView(context: Context) : View(context) {
         if (comicOverlays.isEmpty()) return
 
         val cornerRadius = dp(4f)
-        val innerPad = dp(2f)
-        val minTextPx = sp(9f)
+        val innerPad = dp(3f)
+        val minTextPx = sp(11.5f)
+        val screenSidePad = dp(6f)
 
         for (item in comicOverlays) {
             val localLeft = (item.boundingBox.left - windowOffsetX).toFloat()
@@ -283,25 +287,34 @@ class OverlayCanvasView(context: Context) : View(context) {
 
             val targetSizePx = item.sourceTextSizePx
                 .takeIf { it > 0f }
-                ?.coerceIn(minTextPx, sp(34f))
-                ?: sp(14f)
+                ?.coerceIn(minTextPx, sp(36f))
+                ?: sp(15f)
 
+            val isSingleLineHeading = !item.isParagraphLeftAligned && baseH <= targetSizePx * 1.95f
             val alignment = if (item.isParagraphLeftAligned) {
                 Layout.Alignment.ALIGN_NORMAL
             } else {
                 Layout.Alignment.ALIGN_CENTER
             }
 
-            // Cho phép chiều cao hộp mở rộng nhẹ ~18% để chữ tiếng Việt có dấu (Đ, Ộ, Ặ...) không bị ép bóp nhỏ
-            val maxFitHeight = (baseH * 1.18f + dp(4f)).toInt().coerceAtLeast(dp(16f).toInt())
-            val availWidth = (baseW - innerPad * 2).toInt().coerceAtLeast(16)
-
             comicTextPaint.color = item.textColor
-            comicTextPaint.typeface = if (!item.isParagraphLeftAligned && baseH <= targetSizePx * 1.8f) {
-                Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            comicTextPaint.typeface = if (isSingleLineHeading) boldTypeface else mediumTypeface
+
+            val effectiveBoxW = if (isSingleLineHeading) {
+                comicTextPaint.textSize = targetSizePx
+                val measured = comicTextPaint.measureText(item.translatedText) + innerPad * 2 + dp(6f)
+                val maxExpandedW = (baseW * 1.25f).coerceAtMost(width - screenSidePad * 2)
+                max(baseW, measured.coerceAtMost(maxExpandedW))
             } else {
-                Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+                baseW
             }
+
+            val availWidth = (effectiveBoxW - innerPad * 2).toInt().coerceAtLeast(18)
+            val maxFitHeight = if (item.isParagraphLeftAligned) {
+                (baseH * 1.22f + dp(8f)).toInt()
+            } else {
+                (baseH * 1.32f + dp(8f)).toInt()
+            }.coerceAtLeast(dp(20f).toInt())
 
             val fittedLayout = fitTextAtSourceSize(
                 text = item.translatedText,
@@ -311,22 +324,29 @@ class OverlayCanvasView(context: Context) : View(context) {
                 targetSizePx = targetSizePx,
                 minSizePx = minTextPx,
                 alignment = alignment,
-                lineSpacingMultiplier = if (item.isParagraphLeftAligned) 1.05f else 0.98f
+                lineSpacingMultiplier = if (item.isParagraphLeftAligned) 1.08f else 1.0f
             )
 
-            // Nếu chữ dịch cao hơn một chút (do dấu tiếng Việt) -> mở rộng hộp nền bao kín để chữ rõ đẹp
-            val drawHeight = max(baseH, fittedLayout.height + innerPad * 2)
+            val drawW = max(baseW, effectiveBoxW)
+            val drawH = max(baseH, fittedLayout.height + innerPad * 2)
+
+            val drawLeft = if (item.isParagraphLeftAligned) {
+                localLeft.coerceIn(screenSidePad, max(screenSidePad, width - screenSidePad - drawW))
+            } else {
+                val cx = (localLeft + localRight) * 0.5f
+                (cx - drawW * 0.5f).coerceIn(screenSidePad, max(screenSidePad, width - screenSidePad - drawW))
+            }
             val drawTop = if (item.isParagraphLeftAligned) {
                 localTop
             } else {
-                (localTop + localBottom - drawHeight) * 0.5f
+                (localTop + localBottom - drawH) * 0.5f
             }
 
             reusableRectF.set(
-                localLeft.coerceIn(0f, width.toFloat()),
+                drawLeft.coerceIn(0f, width.toFloat()),
                 drawTop.coerceIn(0f, height.toFloat()),
-                localRight.coerceIn(0f, width.toFloat()),
-                (drawTop + drawHeight).coerceIn(0f, height.toFloat())
+                (drawLeft + drawW).coerceIn(0f, width.toFloat()),
+                (drawTop + drawH).coerceIn(0f, height.toFloat())
             )
 
             // 1. Che sạch 100% chữ gốc bên dưới bằng nền đục trùng màu nền gốc

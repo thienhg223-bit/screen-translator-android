@@ -110,9 +110,9 @@ class OcrProcessor {
 
         if (left >= right || top >= bottom) return@withContext null
 
-        // Chiều cao boundingBox của ML Kit thường lớn hơn fontSize thực khoảng ~18% (do ascender/descender/padding)
+        // Chiều cao boundingBox của ML Kit là Cap Height (~75-80% em-square fontSize) -> nhân 1.16f để khớp cỡ chữ gốc
         val medianLineHeight = computeMedianInt(lineHeights).coerceAtLeast(18)
-        val estimatedFontPx = (medianLineHeight * 0.84f).coerceAtLeast(14f)
+        val estimatedFontPx = (medianLineHeight * 1.16f).coerceAtLeast(18f)
 
         SubtitleOcrResult(
             text = fullText,
@@ -127,8 +127,8 @@ class OcrProcessor {
     }
 
     /**
-     * Quét toàn màn hình cho Comic Mode (có downscale tăng tốc OCR), gom nhóm chính xác từng khung thoại,
-     * đo đúng cỡ chữ gốc và lấy mẫu màu nền từ viền Rect.
+     * Quét toàn màn hình cho Comic/Web Mode (downscale 720px giúp tăng tốc ML Kit OCR gần gấp đôi),
+     * lọc bỏ URL/số thuần vô nghĩa, gom nhóm chính xác từng khối thoại và đo đúng cỡ phông chữ gốc.
      */
     suspend fun recognizeAndGroupComicPage(
         fullScreenBitmap: Bitmap,
@@ -141,7 +141,6 @@ class OcrProcessor {
         val origW = fullScreenBitmap.width
         val origH = fullScreenBitmap.height
 
-        // Downscale nếu chiều rộng > 960px để tăng tốc ML Kit OCR gấp 2–2.5 lần mà vẫn giữ độ nét chữ truyện
         var scaledBitmap: Bitmap? = null
         val ocrBitmap: Bitmap
         val invScaleX: Float
@@ -150,7 +149,7 @@ class OcrProcessor {
         if (origW > MAX_COMIC_OCR_WIDTH_PX) {
             val targetW = MAX_COMIC_OCR_WIDTH_PX
             val targetH = ((origH.toLong() * targetW) / origW).toInt().coerceAtLeast(1)
-            scaledBitmap = Bitmap.createScaledBitmap(fullScreenBitmap, targetW, targetH, true)
+            scaledBitmap = Bitmap.createScaledBitmap(fullScreenBitmap, targetW, targetH, false)
             ocrBitmap = scaledBitmap
             invScaleX = origW.toFloat() / targetW.toFloat()
             invScaleY = origH.toFloat() / targetH.toFloat()
@@ -197,7 +196,7 @@ class OcrProcessor {
 
         groupedUnits.mapNotNull { group ->
             val combinedText = mergeBubbleLinesInReadingOrder(group, script)
-            if (combinedText.isBlank()) return@mapNotNull null
+            if (combinedText.isBlank() || shouldSkipNonTranslatableText(combinedText)) return@mapNotNull null
 
             val sourceFontPx = estimateClusterSourceFontSizePx(group, script)
             val unionRect = computeUnionRect(group, origW, origH, sourceFontPx)
@@ -214,6 +213,21 @@ class OcrProcessor {
                 isParagraphLeftAligned = isWideParagraph
             )
         }
+    }
+
+    private fun shouldSkipNonTranslatableText(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.length <= 1) return true
+        // Bỏ qua URL/đường dẫn thanh địa chỉ trình duyệt (VD: ielts-fighter.com/tin-tuc/...)
+        if (trimmed.contains("://") || trimmed.contains(".com/") || trimmed.contains(".vn/") ||
+            trimmed.contains(".org/") || trimmed.contains(".net/") ||
+            (trimmed.contains('/') && !trimmed.contains(' ') && trimmed.length >= 8)
+        ) {
+            return true
+        }
+        // Bỏ qua chuỗi chỉ toàn số, giờ giấc, ký hiệu (VD: 18:20, 1-13, 97%, 20)
+        val hasAnyLetter = trimmed.any { Character.isLetter(it) }
+        return !hasAnyLetter
     }
 
     private fun scaleRectToOriginal(
@@ -233,7 +247,8 @@ class OcrProcessor {
     }
 
     /**
-     * Ước lượng sát độ lớn phông chữ gốc (px) để chữ dịch tiếng Việt có kích thước tương đương chữ gốc.
+     * Quy đổi chính xác từ chiều cao boundingBox thực của nét chữ (Cap Height ~78% em-square)
+     * sang TextPaint.textSize bằng hệ số 1.18f để phông chữ dịch to rõ bằng đúng phông chữ gốc.
      */
     private fun estimateClusterSourceFontSizePx(
         group: List<AtomicTextUnit>,
@@ -248,7 +263,7 @@ class OcrProcessor {
         }.filter { it >= 10 }
 
         val medianScale = computeMedianInt(glyphScales).coerceAtLeast(20)
-        return (medianScale * 0.92f).coerceAtLeast(16f)
+        return (medianScale * 1.18f).coerceAtLeast(24f)
     }
 
     private fun computeMedianInt(values: List<Int>): Int {
@@ -572,6 +587,6 @@ class OcrProcessor {
 
     companion object {
         private const val TAG = "OcrProcessor"
-        private const val MAX_COMIC_OCR_WIDTH_PX = 960
+        private const val MAX_COMIC_OCR_WIDTH_PX = 720
     }
 }

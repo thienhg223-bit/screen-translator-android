@@ -30,6 +30,18 @@ interface TranslatorRepository {
     ): Result<List<String>>
 
     /**
+     * Dịch cuốn chiếu theo thời gian thực: mỗi khối vừa dịch xong lập tức gọi [onItemTranslated]
+     * để vẽ ngay lên màn hình thay vì chờ toàn trang xong mới hiển thị.
+     */
+    suspend fun translateProgressive(
+        texts: List<String>,
+        sourceLangCode: String,
+        targetLangCode: String,
+        onDownloadStateChanged: ((isDownloading: Boolean, statusMessage: String?) -> Unit)? = null,
+        onItemTranslated: (index: Int, translatedText: String) -> Unit
+    ): Result<Unit>
+
+    /**
      * Khởi động trước Translator & kiểm tra model ngầm ngay khi bật Service để lần dịch đầu tiên tức thì.
      */
     suspend fun warmUp(
